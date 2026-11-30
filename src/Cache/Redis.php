@@ -1,35 +1,34 @@
 <?php
-/**
- * Redis 客户端（同步版，支持自动重连）
- * 
- * 这是最常用的 Redis 类，用于：
- * - Session 管理
- * - 配置读取
- * - 同步查询
- * - 缓存操作
- * 
- * 特性：
- * - 自动重连：操作失败时自动重连并重试
- * - 指数退避：重连延迟逐渐增加，避免雪崩
- */
+
+declare(strict_types=1);
 
 namespace OmniPHP\Cache;
 
-use OmniPHP\Logger;
 use OmniPHP\Config;
+use OmniPHP\Http\ClientLoop;
+use OmniPHP\Logger;
+use Owner888\Async\Async;
+use Owner888\Redis\Config as RedisConfig;
+use Owner888\Redis\RedisError;
+use Owner888\Redis\ServerError;
 
+/**
+ * 异步 Redis 门面（基于 owner888/php-redis + Fiber 连接池）
+ *
+ * 无需 ext-redis C 扩展，在 Workerman Fiber 中全程非阻塞执行；
+ * 传输异常时自动做非阻塞指数退避重试，保持原有静态调用与 instance() 兼容。
+ */
 class Redis
 {
-    protected static ?\Redis $redis = null;
+    protected static ?AsyncRedisAdapter $redis = null;
     protected static bool $connected = false;
-    protected static int $maxRetries = 3; // 最大重试次数
+    protected static int $maxRetries = 3;
     protected static int $retryDelay = 100000; // 初始重试延迟（微秒，100ms）
-    
+    /** @var array<string, mixed> */
+    protected static array $lastConfig = [];
+
     /**
-     * 初始化连接
-     */
-    /**
-     * 初始化 Redis 连接 (支持直接传入配置数组或从全局 Config 读取)
+     * 初始化 Redis 连接（支持直接传入配置数组或从全局 Config 读取）
      *
      * @param array<string, mixed> $config
      */
@@ -38,217 +37,152 @@ class Redis
         if (self::$redis !== null && self::$connected) {
             return;
         }
-        
-        // 检查 Redis 扩展
-        if (!extension_loaded('redis')) {
-            Logger::warning("PHP Redis 扩展未安装，无法使用同步 Redis");
-            return;
+
+        if ($config !== []) {
+            self::$lastConfig = $config;
+        } else {
+            $config = self::$lastConfig;
         }
-        
+
         try {
-            // 优先使用传入配置，其次从全局配置读取
-            $host = $config['host'] ?? (class_exists(Config::class) ? Config::get('cache.redis.host', '127.0.0.1') : '127.0.0.1');
-            $port = (int)($config['port'] ?? (class_exists(Config::class) ? Config::get('cache.redis.port', 6379) : 6379));
-            $password = (string)($config['password'] ?? (class_exists(Config::class) ? Config::get('cache.redis.password', '') : ''));
-            $database = (int)($config['database'] ?? (class_exists(Config::class) ? Config::get('cache.redis.database', 0) : 0));
-            $timeout = (float)($config['timeout'] ?? (class_exists(Config::class) ? Config::get('cache.redis.timeout', 5) : 5));
-            $prefix = (string)($config['prefix'] ?? '');
-            
-            self::$redis = new \Redis();
-            
-            // 连接
-            $result = self::$redis->connect($host, $port, $timeout);
-            
-            if (!$result) {
+            $host = (string) ($config['host'] ?? (class_exists(Config::class) ? Config::get('cache.redis.host', '127.0.0.1') : '127.0.0.1'));
+            $port = (int) ($config['port'] ?? (class_exists(Config::class) ? Config::get('cache.redis.port', 6379) : 6379));
+            $password = (string) ($config['password'] ?? (class_exists(Config::class) ? Config::get('cache.redis.password', '') : ''));
+            $username = (string) ($config['username'] ?? (class_exists(Config::class) ? Config::get('cache.redis.username', '') : ''));
+            $database = (int) ($config['database'] ?? (class_exists(Config::class) ? Config::get('cache.redis.database', 0) : 0));
+            $timeout = (float) ($config['timeout'] ?? (class_exists(Config::class) ? Config::get('cache.redis.timeout', 5.0) : 5.0));
+            $readTimeout = (float) ($config['read_timeout'] ?? (class_exists(Config::class) ? Config::get('cache.redis.read_timeout', 30.0) : 30.0));
+            $poolSize = (int) ($config['pool_size'] ?? (class_exists(Config::class) ? Config::get('cache.redis.pool_size', 16) : 16));
+            $tls = (bool) ($config['tls'] ?? (class_exists(Config::class) ? Config::get('cache.redis.tls', false) : false));
+            $prefix = (string) ($config['prefix'] ?? '');
+
+            $redisConfig = new RedisConfig(
+                host: $host,
+                port: $port,
+                tls: $tls,
+                username: $username !== '' ? $username : null,
+                password: $password !== '' ? $password : null,
+                database: $database,
+                connectTimeout: $timeout,
+                readTimeout: $readTimeout,
+                poolSize: max(1, $poolSize),
+                prefix: $prefix,
+            );
+
+            self::$redis = new AsyncRedisAdapter($redisConfig);
+            $pong = self::$redis->ping();
+
+            if ($pong === 'PONG' || $pong === true) {
+                self::$connected = true;
+                Logger::info("Redis 连接成功 (async php-redis) - {$host}:{$port} (DB: {$database})");
+            } else {
                 self::$connected = false;
-                Logger::error("Redis 连接失败", [
-                    'host' => $host,
-                    'port' => $port,
-                ]);
-                return;
+                self::$redis->close();
+                self::$redis = null;
+                Logger::error('Redis PING 测试失败', ['host' => $host, 'port' => $port]);
             }
-            
-            // 认证（如果有密码）
-            if ($password !== '') {
-                $authResult = self::$redis->auth($password);
-                if (!$authResult) {
-                    self::$connected = false;
-                    Logger::error("Redis 密码认证失败，请检查密码配置", [
-                        'host' => $host,
-                        'port' => $port,
-                    ]);
-                    return;
+        } catch (\Throwable $e) {
+            self::$connected = false;
+            self::$redis?->close();
+            self::$redis = null;
+            Logger::error('Redis 初始化失败', [
+                'error' => $e->getMessage(),
+                'file' => $e->getFile(),
+                'line' => $e->getLine(),
+            ]);
+        }
+    }
+
+    /**
+     * 重新连接 Redis
+     */
+    protected static function reconnect(): bool
+    {
+        try {
+            if (self::$redis !== null) {
+                try {
+                    self::$redis->close();
+                } catch (\Throwable) {
                 }
             }
-
-            if ($database > 0) {
-                self::$redis->select($database);
-            }
-
-            if ($prefix !== '') {
-                self::$redis->setOption(\Redis::OPT_PREFIX, $prefix);
-            }
-            
-            // 选择数据库
-            if ($database > 0) {
-                self::$redis->select($database);
-            }
-            
-            // 测试连接
-            $pingResult = self::$redis->ping();
-            // PHP Redis 扩展可能返回 true, '+PONG', 或 'PONG'
-            if ($pingResult !== true && $pingResult !== '+PONG' && $pingResult !== 'PONG') {
-                self::$connected = false;
-                Logger::error("Redis PING 验证失败", [
-                    'ping_result' => $pingResult,
-                    'ping_type' => gettype($pingResult),
-                    'expected' => 'true/PONG',
-                ]);
-                return;
-            }
-            
-            self::$connected = true;
-            
-            Logger::debug("同步 Redis 连接成功", [
-                'host' => $host,
-                'port' => $port,
-                'database' => $database,
-                'has_password' => !empty($password),
-                'type' => 'sync',
-            ]);
-            
-        } catch (\RedisException $e) {
-            self::$connected = false;
-            
-            Logger::error("同步 Redis 连接失败: " . $e->getMessage(), [
-                'host' => Config::get('cache.redis.host', '127.0.0.1'),
-                'port' => Config::get('cache.redis.port', 6379),
-                'type' => 'sync',
-            ]);
-        }
-    }
-    
-    /**
-     * 重连（强制重新建立连接）
-     */
-    private static function reconnect(): bool
-    {
-        // 关闭旧连接
-        self::$connected = false;
-        if (self::$redis) {
-            try {
-                self::$redis->close();
-            } catch (\RedisException $e) {
-                // 忽略关闭错误
-            }
             self::$redis = null;
+            self::$connected = false;
+
+            self::init(self::$lastConfig);
+            return self::$connected;
+        } catch (\Throwable $e) {
+            self::$connected = false;
+            Logger::error('Redis 重连异常', ['error' => $e->getMessage()]);
+            return false;
         }
-        
-        // 重新初始化
-        self::init();
-        
-        return self::$connected;
     }
-    
+
     /**
-     * 执行带自动重连的操作
-     * 
-     * 注意：Redis Broken pipe 产生的是 PHP Notice 而非 RedisException，
-     * 因此需要通过 set_error_handler 将其转化为异常来触发重连。
+     * 带自动重连的操作执行器（仅对传输错误做非阻塞指数退避重试，ServerError 直接抛出）
+     *
+     * @param array<string, mixed> $context
      */
-    private static function executeWithRetry(callable $operation, string $operationName, array $context = []): mixed
+    protected static function executeWithRetry(callable $operation, string $operationName, array $context = []): mixed
     {
         $retries = 0;
-        $delay = self::$retryDelay;
-        
+        $delayUs = self::$retryDelay;
+
         while ($retries <= self::$maxRetries) {
             try {
-                // 确保已连接
                 if (!self::isConnected()) {
                     self::init();
                 }
-                
-                // 如果还是没连接，尝试重连
+
                 if (!self::isConnected()) {
-                    throw new \RedisException("Redis 未连接");
+                    throw new RedisError('Redis 未连接');
                 }
-                
-                // 临时错误处理器：将 Redis 的 Notice/Warning 转为异常
-                // Broken pipe 会产生 Notice 而非 RedisException
-                set_error_handler(function($errno, $errstr) {
-                    if (stripos($errstr, 'Redis') !== false || 
-                        stripos($errstr, 'Broken pipe') !== false ||
-                        stripos($errstr, 'Connection lost') !== false ||
-                        stripos($errstr, 'went away') !== false) {
-                        throw new \RedisException($errstr, $errno);
-                    }
-                    return false; // 非 Redis 错误继续使用默认处理
-                });
-                
-                // 执行操作
-                $result = $operation();
-                
-                // 恢复默认错误处理
-                restore_error_handler();
-                
-                // 检查 Redis 内部错误
-                if (self::$redis && ($lastError = self::$redis->getLastError())) {
-                    self::$redis->clearLastError();
-                    throw new \RedisException($lastError);
-                }
-                
-                return $result;
-                
-            } catch (\RedisException $e) {
-                // 确保恢复默认错误处理
-                restore_error_handler();
-                
+
+                return $operation();
+            } catch (ServerError $e) {
+                // Redis 服务端业务错误（如 BUSYGROUP / WRONGTYPE），连接本身健康，不重试
+                throw $e;
+            } catch (RedisError $e) {
                 $retries++;
-                
-                Logger::warning("Redis {$operationName} 失败，尝试重连 (重试 {$retries}/" . self::$maxRetries . ")", array_merge($context, [
+                Logger::warning("Redis {$operationName} 失败，尝试重连 (重试 {$retries}/" . self::$maxRetries . ')', array_merge($context, [
                     'error' => $e->getMessage(),
                     'retry' => $retries,
                 ]));
-                
-                // 标记为未连接
+
                 self::$connected = false;
-                
-                // 如果还有重试次数，等待后重连
+
                 if ($retries <= self::$maxRetries) {
-                    usleep($delay);
-                    $delay *= 2; // 指数退避
-                    
-                    // 尝试重连
+                    $delaySeconds = $delayUs / 1_000_000.0;
+                    $delayUs *= 2;
+                    ClientLoop::run(static fn () => Async::delay($delaySeconds));
+
                     if (!self::reconnect()) {
-                        Logger::error("Redis 重连失败 (重试 {$retries}/" . self::$maxRetries . ")", $context);
-                        // 继续重试
-                        continue;
+                        Logger::error("Redis 重连失败 (重试 {$retries}/" . self::$maxRetries . ')', $context);
                     }
-                } else {
-                    // 超过最大重试次数
-                    Logger::error("Redis {$operationName} 最终失败，已达最大重试次数", array_merge($context, [
-                        'error' => $e->getMessage(),
-                        'retries' => $retries,
-                    ]));
-                    throw $e;
+                    continue;
                 }
+
+                Logger::error("Redis {$operationName} 最终失败，已达最大重试次数", array_merge($context, [
+                    'error' => $e->getMessage(),
+                    'retries' => $retries,
+                ]));
+                throw $e;
             }
         }
-        
+
         return null;
     }
-    
+
     /**
-     * 获取 Redis 实例
+     * 获取 Redis 异步适配器实例
      */
-    public static function instance(): ?\Redis
+    public static function instance(): ?AsyncRedisAdapter
     {
         if (!self::$connected) {
             self::init();
         }
         return self::$redis;
     }
-    
+
     /**
      * 是否已连接
      */
@@ -256,56 +190,49 @@ class Redis
     {
         return self::$connected && self::$redis !== null;
     }
-    
+
     /**
-     * 获取值（同步，支持自动重连）
+     * 获取值（JSON 自动反序列化）
      */
     public static function get(string $key): mixed
     {
         return self::executeWithRetry(
-            function() use ($key) {
+            static function () use ($key): mixed {
                 $value = self::$redis->get($key);
                 return $value !== false ? json_decode($value, true) : null;
             },
             'GET',
-            ['key' => $key]
+            ['key' => $key],
         );
     }
-    
+
     /**
-     * 设置值（同步，支持自动重连）
+     * 设置值（JSON 自动序列化）
      */
     public static function set(string $key, mixed $value, int $ttl = 3600): bool
     {
         return self::executeWithRetry(
-            function() use ($key, $value, $ttl) {
-                return self::$redis->setex($key, $ttl, json_encode($value, JSON_UNESCAPED_UNICODE));
-            },
+            static fn (): bool => self::$redis->setex($key, $ttl, json_encode($value, JSON_UNESCAPED_UNICODE)),
             'SET',
-            ['key' => $key, 'ttl' => $ttl]
+            ['key' => $key, 'ttl' => $ttl],
         ) ?? false;
     }
-    
-    /**
-     * 删除键（同步，支持自动重连）
-     */
+
     public static function delete(string $key): bool
     {
         return self::executeWithRetry(
-            function() use ($key) {
-                return self::$redis->del($key) > 0;
-            },
+            static fn (): bool => self::$redis->del($key) > 0,
             'DELETE',
-            ['key' => $key]
+            ['key' => $key],
         ) ?? false;
     }
 
     public static function del(string ...$keys): int
     {
-        return (int)self::executeWithRetry(
-            fn() => self::$redis->del(...$keys),
+        return (int) self::executeWithRetry(
+            static fn (): int => self::$redis->del(...$keys),
             'DEL',
-            ['keys' => $keys]
+            ['keys' => $keys],
         );
     }
 
@@ -315,83 +242,63 @@ class Redis
         if ($val === null || $val === false) {
             return null;
         }
-        return is_array($val) ? $val : json_decode((string)$val, true);
+        return is_array($val) ? $val : json_decode((string) $val, true);
     }
 
     public static function setJson(string $key, mixed $value, int $ttl = 86400): bool
     {
         return self::set($key, $value, $ttl);
     }
-    
-    /**
-     * 设置键的过期时间（秒，支持自动重连）
-     */
+
     public static function expire(string $key, int $seconds): bool
     {
         return self::executeWithRetry(
-            function() use ($key, $seconds) {
-                return self::$redis->expire($key, $seconds);
-            },
+            static fn (): bool => self::$redis->expire($key, $seconds),
             'EXPIRE',
-            ['key' => $key, 'seconds' => $seconds]
+            ['key' => $key, 'seconds' => $seconds],
         ) ?? false;
     }
-    
-    /**
-     * 检查键是否存在（同步，支持自动重连）
-     */
+
     public static function exists(string $key): bool
     {
         return self::executeWithRetry(
-            function() use ($key) {
-                return self::$redis->exists($key) > 0;
-            },
+            static fn (): bool => self::$redis->exists($key) > 0,
             'EXISTS',
-            ['key' => $key]
+            ['key' => $key],
         ) ?? false;
     }
-    
-    /**
-     * 获取所有匹配的键（同步，支持自动重连）
-     */
+
+    /** @return list<string> */
     public static function keys(string $pattern): array
     {
         return self::executeWithRetry(
-            function() use ($pattern) {
-                return self::$redis->keys($pattern) ?: [];
-            },
+            static fn (): array => self::$redis->keys($pattern),
             'KEYS',
-            ['pattern' => $pattern]
+            ['pattern' => $pattern],
         ) ?? [];
     }
-    
+
     /**
-     * 魔术方法：代理所有未定义的静态方法到 Redis 实例
-     * 
-     * 这样可以调用任何 Redis 原生方法，并且都享有自动重连的保护
-     * 例如：Redis::rPush(), Redis::multi(), Redis::exec() 等
+     * 代理所有未定义的静态方法到异步 Redis 适配器
      */
     public static function __callStatic(string $method, array $arguments): mixed
     {
         return self::executeWithRetry(
-            function() use ($method, $arguments) {
-                return self::$redis->$method(...$arguments);
-            },
+            static fn (): mixed => self::$redis->$method(...$arguments),
             strtoupper($method),
-            ['method' => $method, 'args_count' => count($arguments)]
+            ['method' => $method, 'args_count' => count($arguments)],
         );
     }
-    
+
     /**
-     * 关闭连接
+     * 关闭连接并清空状态
      */
     public static function close(): void
     {
-        if (self::$redis) {
+        if (self::$redis !== null) {
             try {
                 self::$redis->close();
-            } catch (\RedisException $e) {
-                // 忽略关闭错误
+            } catch (\Throwable) {
             }
             self::$redis = null;
             self::$connected = false;

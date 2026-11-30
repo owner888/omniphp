@@ -286,7 +286,7 @@ class Cache
             // Redis 批量设置
             $instance = Redis::instance();
             if ($instance) {
-                $pipeline = $instance->multi(\Redis::PIPELINE);
+                $pipeline = $instance->multi(defined('Redis::PIPELINE') ? \Redis::PIPELINE : 2);
                 foreach ($data as $key => $value) {
                     $pipeline->setex($key, $ttl, json_encode($value, JSON_UNESCAPED_UNICODE));
                 }

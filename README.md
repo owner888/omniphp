@@ -33,13 +33,13 @@ opened once per worker, and nothing assumes PHP-FPM's request-scoped lifecycle.
 
 - PHP 8.4+
 - ext-openssl, ext-json, ext-mbstring, ext-pdo
-- ext-redis (for the Redis cache driver, the queue and the rate limiter)
 - workerman/workerman ^5.2.4
 - revolt/event-loop ^1.1
 - owner888/php-async ^1.0
 - owner888/php-http ^1.1
+- owner888/php-redis ^1.0 (pure-PHP async Redis client; `ext-redis` is no longer required)
 
-`Application::workerman()` always enables Workerman's Fiber event loop (the legacy `$fiber` opt-out has been removed). On PHP 8.6+, Revolt automatically uses the native `Io\Poll` driver when none of the `uv`, `ev` or `event` extensions is installed. PHP 8.4 and 8.5 continue to use Revolt's available fallback drivers. Synchronous PDO and Redis calls remain blocking regardless of the event-loop driver.
+`Application::workerman()` always enables Workerman's Fiber event loop (the legacy `$fiber` opt-out has been removed). On PHP 8.6+, Revolt automatically uses the native `Io\Poll` driver when none of the `uv`, `ev` or `event` extensions is installed. PHP 8.4 and 8.5 continue to use Revolt's available fallback drivers. Synchronous PDO calls remain blocking regardless of the event-loop driver; HTTP (`owner888/php-http`) and Redis (`owner888/php-redis`) both run non-blocking on the Revolt scheduler.
 
 ### HTTP client
 
@@ -97,10 +97,10 @@ php server.php reload     # re-fork workers after a code change
 - Queue job handlers implement `OmniPHP\Queue\HandlerInterface` and are registered by job
   name in `config/queue.php` under `handlers`.
 - Call `Consumer::consume()` once from a dedicated Workerman worker's `onWorkerStart`, and
-  `Consumer::stop()` from `onWorkerStop`. Consumption schedules one job at a time, returns
-  immediately to the event loop, polls Redis without `BLOCK`, and backs off on idle/error.
-  Synchronous Redis calls and job handlers can still block the dedicated worker; the
-  consumer does not make them asynchronous.
+  `Consumer::stop()` from `onWorkerStop`. Consumption suspends its Fiber in async
+  `XREADGROUP BLOCK` via `owner888/php-redis` (zero idle polling, immediate wake-up on new
+  jobs, and immediate `AbortSignal` cancellation on `stop()`), while other timers and
+  connections in the same worker keep running.
 - Application-level hooks are registered at bootstrap rather than discovered:
   `Logger::registerEngine()` for extra log sinks, `RedisQueue::setDlqListener()` for
   dead-letter notifications, `Router::setExceptionHandler()` for error rendering.

@@ -6,6 +6,8 @@ namespace OmniPHP\Queue;
 
 use Exception;
 use OmniPHP\Config;
+use Owner888\Async\AbortController;
+use Owner888\Async\AbortError;
 use Workerman\Timer;
 use Workerman\Worker;
 
@@ -19,6 +21,7 @@ class Consumer
     private bool $running = false;
     private bool $started = false;
     private ?int $timerId = null;
+    private ?AbortController $abort = null;
     private array $claimedTasks = [];
     private float $nextClaimAt = 0.0;
     private int $processedCount = 0;
@@ -74,6 +77,7 @@ class Consumer
 
         $this->started = true;
         $this->running = true;
+        $this->abort = new AbortController();
         $this->schedule(0.001);
     }
 
@@ -91,7 +95,7 @@ class Consumer
             return;
         }
 
-        $delay = 0.2;
+        $delay = 0.001;
         try {
             // 每轮最多处理一个任务；任务完成后才安排下一轮，避免 Fiber 挂起时重入。
             if ($this->claimedTasks === [] && microtime(true) >= $this->nextClaimAt) {
@@ -101,14 +105,18 @@ class Consumer
 
             $task = $this->claimedTasks !== []
                 ? array_shift($this->claimedTasks)
-                : $this->queue->poll();
+                : $this->queue->pop(3, $this->abort?->signal);
 
             if ($task !== null) {
                 $this->processTask($task);
                 $this->checkMemory();
-                $delay = 0.001;
             } else {
                 $this->checkMemory();
+            }
+        } catch (AbortError $e) {
+            if ($this->running) {
+                echo "[ERROR] Consumer aborted unexpectedly: " . $e->getMessage() . "\n";
+                $delay = 1.0;
             }
         } catch (\Throwable $e) {
             echo "[ERROR] Consumer error: " . $e->getMessage() . "\n";
@@ -210,6 +218,7 @@ class Consumer
             return;
         }
         $this->running = false;
+        $this->abort?->abort('Consumer stopping');
         if ($this->timerId !== null) {
             Timer::del($this->timerId);
             $this->timerId = null;

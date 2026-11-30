@@ -18,7 +18,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: openssl, json, mbstring, pdo, pdo_sqlite, redis
+          extensions: openssl, json, mbstring, pdo, pdo_sqlite
           coverage: none
 
       - name: Validate composer.json

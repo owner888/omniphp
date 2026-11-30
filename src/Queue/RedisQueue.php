@@ -6,6 +6,7 @@ use Exception;
 use OmniPHP\Cache\Redis;
 use OmniPHP\Config;
 use OmniPHP\Logger;
+use Owner888\Async\AbortSignal;
 
 class RedisQueue
 {
@@ -155,7 +156,7 @@ class RedisQueue
         return Redis::zAdd($delayedQueue, $score, json_encode($task, JSON_UNESCAPED_UNICODE)) !== false;
     }
 
-    public function pop(int $timeout = 0): ?array
+    public function pop(int $timeout = 0, ?AbortSignal $signal = null): ?array
     {
         $block = $timeout > 0 ? $timeout * 1000 : $this->readBlockMs;
 
@@ -164,7 +165,8 @@ class RedisQueue
             $this->consumerName,
             [$this->streamName => '>'],
             $this->readCount,
-            $block
+            $block,
+            $signal
         );
 
         if (!is_array($result) || !isset($result[$this->streamName]) || empty($result[$this->streamName])) {

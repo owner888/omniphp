@@ -8,6 +8,7 @@ use OmniPHP\Config;
 use OmniPHP\Queue\Consumer;
 use OmniPHP\Queue\HandlerInterface;
 use OmniPHP\Queue\RedisQueue;
+use Owner888\Async\AbortSignal;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Workerman\Events\Fiber;
@@ -16,7 +17,7 @@ use Workerman\Timer;
 final class ConsumerTest extends TestCase
 {
     #[RunInSeparateProcess]
-    public function testConsumerYieldsBetweenJobsAndStopsPolling(): void
+    public function testConsumerUsesBlockingPopWithAbortSignalAndYieldsBetweenJobs(): void
     {
         $loop = new Fiber();
         Timer::init($loop);
@@ -26,7 +27,6 @@ final class ConsumerTest extends TestCase
         $claimed = ['id' => 'claimed', 'job' => 'missing'];
         $fresh = ['id' => 'fresh', 'job' => 'success'];
         $queue->expects(self::once())->method('claimStalePending')->willReturn([$claimed]);
-        $queue->expects(self::never())->method('pop');
         $handled = [];
         $heartbeat = false;
         $queue->expects(self::once())->method('failed')->willReturnCallback(function (array $task, string $error) use (&$handled, &$heartbeat): void {
@@ -42,16 +42,17 @@ final class ConsumerTest extends TestCase
             return true;
         });
 
-        // HandlerInterface is currently declared in Consumer.php.
         class_exists(Consumer::class);
         $handler = new class implements HandlerInterface {
             public function handle(array $data): void {}
         };
         Config::set('queue.handlers', ['success' => $handler::class]);
         $consumer = new Consumer('default', $queue);
-        $polls = 0;
-        $queue->expects(self::exactly(2))->method('poll')->willReturnCallback(function () use ($fresh, $consumer, &$polls): ?array {
-            if (++$polls === 1) {
+        $pops = 0;
+        $seenSignal = null;
+        $queue->expects(self::exactly(2))->method('pop')->willReturnCallback(function (int $timeout, ?AbortSignal $signal) use ($fresh, $consumer, &$pops, &$seenSignal): ?array {
+            $seenSignal = $signal;
+            if (++$pops === 1) {
                 return $fresh;
             }
             Timer::delay(0, $consumer->stop(...));
@@ -62,6 +63,8 @@ final class ConsumerTest extends TestCase
         self::assertSame([], $handled);
         $loop->run();
 
+        self::assertInstanceOf(AbortSignal::class, $seenSignal);
+        self::assertTrue($seenSignal->aborted(), 'stop() must abort the consumer signal');
         self::assertTrue($yieldedBetweenJobs, 'The event loop must run between jobs');
         self::assertSame(['claimed', 'fresh'], $handled);
         self::assertSame(1, $consumer->getStats()['failed']);
@@ -69,7 +72,7 @@ final class ConsumerTest extends TestCase
     }
 
     #[RunInSeparateProcess]
-    public function testPollingErrorBacksOffWithoutBlockingTimer(): void
+    public function testPopErrorBacksOffWithoutBlockingTimer(): void
     {
         $loop = new Fiber();
         Timer::init($loop);
@@ -77,7 +80,7 @@ final class ConsumerTest extends TestCase
         $queue->method('stats')->willReturn(['mode' => 'streams', 'queue' => 'default', 'stream' => 'stream:test', 'group' => 'group:test']);
         $queue->method('cleanupStaleConsumers')->willReturn(['removed' => 0, 'kept' => 0, 'reclaimed_pending' => 0]);
         $queue->method('claimStalePending')->willReturn([]);
-        $queue->expects(self::once())->method('poll')->willThrowException(new \RuntimeException('test error'));
+        $queue->expects(self::once())->method('pop')->willThrowException(new \RuntimeException('test error'));
         $consumer = new Consumer('default', $queue);
         $consumer->consume();
         $loop->delay(0.03, $consumer->stop(...));

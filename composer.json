@@ -32,6 +32,7 @@
         "ext-pdo": "*",
         "owner888/php-async": "^1.0",
         "owner888/php-http": "^1.1",
+        "owner888/php-redis": "^1.0",
         "revolt/event-loop": "^1.1",
         "workerman/workerman": "^5.2.4"
     },
