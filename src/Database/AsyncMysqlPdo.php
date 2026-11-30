@@ -10,6 +10,7 @@ use Owner888\Mysql\Config as MysqlConfig;
 use Owner888\Mysql\Connection as MysqlConnection;
 use Owner888\Mysql\MysqlClient;
 use Owner888\Mysql\MysqlError;
+use Owner888\Mysql\Pool as MysqlPool;
 use Owner888\Mysql\QueryError;
 use Owner888\Mysql\Result;
 use PDO;
@@ -28,9 +29,9 @@ class AsyncMysqlPdo extends PDO
     private readonly MysqlClient $client;
     private int $defaultFetchMode = PDO::FETCH_ASSOC;
 
-    /** @var WeakMap<Fiber, MysqlConnection> */
+    /** @var WeakMap<Fiber, object> RAII guards ensuring abandoned transactions release their pool slot on Fiber GC */
     private WeakMap $fiberTransactions;
-    private ?MysqlConnection $rootTransaction = null;
+    private ?object $rootTransaction = null;
 
     /** @var WeakMap<Fiber, int> */
     private WeakMap $fiberInsertIds;
@@ -81,7 +82,8 @@ class AsyncMysqlPdo extends PDO
     public function close(): void
     {
         if ($this->rootTransaction !== null) {
-            $this->rootTransaction->close();
+            $conn = $this->rootTransaction->detach();
+            $conn?->close();
             $this->rootTransaction = null;
         }
         $this->client->close();
@@ -158,11 +160,12 @@ class AsyncMysqlPdo extends PDO
             throw self::toPdoException($e);
         }
 
+        $guard = self::makeTxGuard($conn, $this->client->pool());
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
-            $this->fiberTransactions[$fiber] = $conn;
+            $this->fiberTransactions[$fiber] = $guard;
         } else {
-            $this->rootTransaction = $conn;
+            $this->rootTransaction = $guard;
         }
         return true;
     }
@@ -276,23 +279,56 @@ class AsyncMysqlPdo extends PDO
     private function currentTxConnection(): ?MysqlConnection
     {
         $fiber = Fiber::getCurrent();
-        if ($fiber !== null) {
-            return $this->fiberTransactions[$fiber] ?? null;
-        }
-        return $this->rootTransaction;
+        $guard = $fiber !== null ? ($this->fiberTransactions[$fiber] ?? null) : $this->rootTransaction;
+        return $guard?->connection();
     }
 
     private function takeTxConnection(): ?MysqlConnection
     {
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
-            $conn = $this->fiberTransactions[$fiber] ?? null;
+            $guard = $this->fiberTransactions[$fiber] ?? null;
             unset($this->fiberTransactions[$fiber]);
-            return $conn;
+            return $guard?->detach();
         }
-        $conn = $this->rootTransaction;
+        $guard = $this->rootTransaction;
         $this->rootTransaction = null;
-        return $conn;
+        return $guard?->detach();
+    }
+
+    private static function makeTxGuard(MysqlConnection $conn, MysqlPool $pool): object
+    {
+        return new class($conn, $pool) {
+            private ?MysqlConnection $conn;
+
+            public function __construct(MysqlConnection $conn, private readonly MysqlPool $pool)
+            {
+                $this->conn = $conn;
+            }
+
+            public function connection(): ?MysqlConnection
+            {
+                return $this->conn;
+            }
+
+            public function detach(): ?MysqlConnection
+            {
+                $c = $this->conn;
+                $this->conn = null;
+                return $c;
+            }
+
+            public function __destruct()
+            {
+                if ($this->conn !== null) {
+                    $c = $this->conn;
+                    $this->conn = null;
+                    // Abandoned transaction: close dirty connection and return the pool slot.
+                    $c->close();
+                    $this->pool->release($c);
+                }
+            }
+        };
     }
 
     private function recordInsertId(int $id): void

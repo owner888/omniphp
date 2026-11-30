@@ -104,6 +104,20 @@ final class AsyncMysqlIntegrationTest extends TestCase
             }
             self::assertSame(2, DB::table($table)->count());
 
+            // 5.5 Abandoned manual beginTransaction() in a Fiber must release its pool slot on Fiber GC
+            $pdo = DB::connection();
+            self::assertInstanceOf(AsyncMysqlPdo::class, $pdo);
+            (static function () use ($pdo): void {
+                $f = new \Fiber(static function () use ($pdo): void {
+                    $pdo->beginTransaction();
+                    // Intentionally exit Fiber without commit/rollBack
+                });
+                $f->start();
+                unset($f);
+            })();
+            gc_collect_cycles();
+            self::assertSame(2, DB::table($table)->count());
+
             // 6. Concurrent SLEEP queries across Workerman Fibers + heartbeat timer
             $hbId = Timer::repeat(0.02, static function () use (&$heartbeats): void {
                 $heartbeats++;
