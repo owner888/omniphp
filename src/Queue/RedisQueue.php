@@ -181,6 +181,27 @@ class RedisQueue
         return null;
     }
 
+    /** Read at most one new message without issuing Redis BLOCK. */
+    public function poll(): ?array
+    {
+        $result = Redis::xReadGroup(
+            $this->streamGroup,
+            $this->consumerName,
+            [$this->streamName => '>'],
+            1
+        );
+
+        if (!is_array($result) || empty($result[$this->streamName])) {
+            return null;
+        }
+
+        foreach ($result[$this->streamName] as $messageId => $fields) {
+            return $this->decodeStreamTask((string)$messageId, (array)$fields);
+        }
+
+        return null;
+    }
+
     public function popMulti(int $count = 10): array
     {
         $result = Redis::xReadGroup(

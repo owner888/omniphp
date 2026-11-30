@@ -1,9 +1,13 @@
 <?php
 
+declare(strict_types=1);
+
 namespace OmniPHP\Queue;
 
 use Exception;
 use OmniPHP\Config;
+use Workerman\Timer;
+use Workerman\Worker;
 
 /**
  * 消费者类 - 用于处理队列中的任务
@@ -11,16 +15,18 @@ use OmniPHP\Config;
 class Consumer
 {
     private RedisQueue $queue;
-    private string $queueType;
     private array $handlers;
-    private bool $running = true;
+    private bool $running = false;
+    private bool $started = false;
+    private ?int $timerId = null;
+    private array $claimedTasks = [];
+    private float $nextClaimAt = 0.0;
     private int $processedCount = 0;
     private int $failedCount = 0;
 
-    public function __construct(string $queueType = 'default')
+    public function __construct(string $queueType = 'default', ?RedisQueue $queue = null)
     {
-        $this->queueType = $queueType;
-        $this->queue = new RedisQueue($queueType);
+        $this->queue = $queue ?? new RedisQueue($queueType);
         $this->loadHandlers();
 
         // 启动时清理僵尸 consumer + 把 idle pending 拉回本 consumer
@@ -54,6 +60,10 @@ class Consumer
      */
     public function consume(): void
     {
+        if ($this->started) {
+            return;
+        }
+
         echo "[Consumer] Started at " . date('Y-m-d H:i:s') . "\n";
         $stats = $this->queue->stats();
         echo "[Consumer] Mode: {$stats['mode']}\n";
@@ -62,29 +72,50 @@ class Consumer
             echo "[Consumer] Listening on stream: {$stats['stream']} (group: {$stats['group']})\n";
         }
 
-        while ($this->running) {
-            try {
-                $this->consumeClaimedTasks();
+        $this->started = true;
+        $this->running = true;
+        $this->schedule(0.001);
+    }
 
-                // 阻塞式获取任务（等待3秒）
-                $task = $this->queue->pop(3);
+    private function schedule(float $delay): void
+    {
+        if ($this->running) {
+            $this->timerId = Timer::delay($delay, $this->tick(...));
+        }
+    }
 
-                if ($task === null) {
-                    // 空闲时检查内存
-                    $this->checkMemory();
-                    continue;
-                }
-
-                $this->processTask($task);
-
-            } catch (Exception $e) {
-                echo "[ERROR] Consumer error: " . $e->getMessage() . "\n";
-                sleep(1);
-            }
+    private function tick(): void
+    {
+        $this->timerId = null;
+        if (!$this->running) {
+            return;
         }
 
-        echo "[Consumer] Stopped at " . date('Y-m-d H:i:s') . "\n";
-        echo "[Consumer] Processed: {$this->processedCount}, Failed: {$this->failedCount}\n";
+        $delay = 0.2;
+        try {
+            // 每轮最多处理一个任务；任务完成后才安排下一轮，避免 Fiber 挂起时重入。
+            if ($this->claimedTasks === [] && microtime(true) >= $this->nextClaimAt) {
+                $this->claimedTasks = $this->queue->claimStalePending();
+                $this->nextClaimAt = microtime(true) + 3.0;
+            }
+
+            $task = $this->claimedTasks !== []
+                ? array_shift($this->claimedTasks)
+                : $this->queue->poll();
+
+            if ($task !== null) {
+                $this->processTask($task);
+                $this->checkMemory();
+                $delay = 0.001;
+            } else {
+                $this->checkMemory();
+            }
+        } catch (\Throwable $e) {
+            echo "[ERROR] Consumer error: " . $e->getMessage() . "\n";
+            $delay = 1.0;
+        } finally {
+            $this->schedule($delay);
+        }
     }
 
     /**
@@ -140,22 +171,6 @@ class Consumer
         }
     }
 
-    private function consumeClaimedTasks(): void
-    {
-        $claimed = $this->queue->claimStalePending();
-        if (empty($claimed)) {
-            return;
-        }
-
-        echo "[Consumer] Claimed " . count($claimed) . " stale pending task(s) on {$this->queueType}\n";
-        foreach ($claimed as $task) {
-            if (!$this->running) {
-                break;
-            }
-            $this->processTask($task);
-        }
-    }
-
     /**
      * 获取任务处理器
      */
@@ -181,6 +196,8 @@ class Consumer
         if ($memory > $maxMemory) {
             echo "[WARNING] Memory usage: " . round($memory / 1024 / 1024, 2) . "MB, restarting...\n";
             $this->stop();
+            // 当前消费者运行在独立 Worker，退出后由 master 拉起新进程。
+            Worker::stopAll();
         }
     }
 
@@ -189,8 +206,18 @@ class Consumer
      */
     public function stop(): void
     {
+        if (!$this->running) {
+            return;
+        }
         $this->running = false;
+        if ($this->timerId !== null) {
+            Timer::del($this->timerId);
+            $this->timerId = null;
+        }
+        // 未处理的 claimed 消息不 ack，留在 Redis pending 供之后恢复。
+        $this->claimedTasks = [];
         echo "[Consumer] Stopping gracefully...\n";
+        echo "[Consumer] Processed: {$this->processedCount}, Failed: {$this->failedCount}\n";
     }
 
     /**
