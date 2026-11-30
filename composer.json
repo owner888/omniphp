@@ -27,11 +27,13 @@
     },
     "require": {
         "php": ">=8.4",
-        "ext-curl": "*",
         "ext-json": "*",
         "ext-mbstring": "*",
         "ext-pdo": "*",
-        "workerman/workerman": "^5.1"
+        "owner888/php-async": "^1.0",
+        "owner888/php-http": "^1.1",
+        "revolt/event-loop": "^1.1",
+        "workerman/workerman": "^5.2.4"
     },
     "require-dev": {
         "phpunit/phpunit": "^11.5"

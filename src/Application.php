@@ -2,6 +2,7 @@
 
 namespace OmniPHP;
 
+use OmniPHP\Http\ClientLoop;
 use Workerman\Worker;
 
 /**
@@ -67,14 +68,13 @@ final class Application
      * 必须在任何 Worker 实例化之前调用；fork 之后 child 继承 driver。
      * 生成的文件名：{name}.pid、logs/{name}.log、logs/{name}_stdout.log。
      */
-    public static function workerman(string $name = 'workerman', bool $fiber = true): void
+    public static function workerman(string $name = 'workerman'): void
     {
         if (!defined('RUNTIME_PATH')) {
             throw new \RuntimeException('Application::workerman() requires RUNTIME_PATH; call Application::boot() first');
         }
-        if ($fiber) {
-            Worker::$eventLoopClass = \Workerman\Events\Fiber::class;
-        }
+        Worker::$eventLoopClass = \Workerman\Events\Fiber::class;
+        ClientLoop::install();
         Worker::$pidFile    = RUNTIME_PATH . "/{$name}.pid";
         Worker::$logFile    = RUNTIME_PATH . "/logs/{$name}.log";
         Worker::$stdoutFile = RUNTIME_PATH . "/logs/{$name}_stdout.log";
