@@ -58,6 +58,11 @@ class AsyncMysqlStatement extends PDOStatement
         $input = $params ?? $this->boundParams;
         [$sql, $positional] = self::normalizeParameters($this->sql, $input);
 
+        if ($positional !== [] && self::requiresEmulatedPrepare($sql)) {
+            $sql = $this->interpolateParameters($sql, $positional);
+            $positional = [];
+        }
+
         $this->result = $this->pdo->runQuery($sql, $positional);
         $this->cursor = 0;
         return true;
@@ -231,5 +236,63 @@ class AsyncMysqlStatement extends PDOStatement
         }
 
         return [$out, $positional];
+    }
+
+    /**
+     * MySQL server-side prepared statements (COM_STMT_PREPARE) reject `?` placeholders in
+     * SHOW / DDL / session statements (e.g. `SHOW TABLES LIKE ?`), which pdo_mysql allows
+     * via client-side emulated prepares.
+     */
+    private static function requiresEmulatedPrepare(string $sql): bool
+    {
+        return preg_match('/^\s*(SHOW|USE|SET|CREATE|ALTER|DROP|TRUNCATE|RENAME|DESCRIBE|DESC)\b/i', $sql) === 1;
+    }
+
+    /**
+     * Safely interpolate positional `?` placeholders outside SQL string literals.
+     *
+     * @param list<mixed> $params
+     */
+    private function interpolateParameters(string $sql, array $params): string
+    {
+        $out = '';
+        $len = strlen($sql);
+        $inQuote = null;
+        $paramIdx = 0;
+        $paramCount = count($params);
+
+        for ($i = 0; $i < $len; $i++) {
+            $ch = $sql[$i];
+            if ($inQuote !== null) {
+                $out .= $ch;
+                if ($ch === '\\' && $i + 1 < $len) {
+                    $out .= $sql[++$i];
+                } elseif ($ch === $inQuote) {
+                    $inQuote = null;
+                }
+                continue;
+            }
+
+            if ($ch === "'" || $ch === '"' || $ch === '`') {
+                $inQuote = $ch;
+                $out .= $ch;
+                continue;
+            }
+
+            if ($ch === '?' && $paramIdx < $paramCount) {
+                $val = $params[$paramIdx++];
+                $out .= match (true) {
+                    $val === null => 'NULL',
+                    is_bool($val) => $val ? '1' : '0',
+                    is_int($val), is_float($val) => (string) $val,
+                    default => (string) $this->pdo->quote((string) $val),
+                };
+                continue;
+            }
+
+            $out .= $ch;
+        }
+
+        return $out;
     }
 }

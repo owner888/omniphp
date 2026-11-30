@@ -6,6 +6,7 @@ namespace OmniPHP\Tests\Database;
 
 use OmniPHP\Database\AsyncMysqlPdo;
 use OmniPHP\Database\DB;
+use OmniPHP\Database\Schema;
 use OmniPHP\Http\ClientLoop;
 use PDO;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
@@ -70,6 +71,10 @@ final class AsyncMysqlIntegrationTest extends TestCase
                 name VARCHAR(128) NOT NULL,
                 val INT NOT NULL DEFAULT 0
             ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+
+            // 2.5 Schema::hasTable uses `SHOW TABLES LIKE ?`
+            self::assertTrue(Schema::hasTable($table));
+            self::assertFalse(Schema::hasTable($table . '_missing'));
 
             // 3. QueryBuilder insertGetId / where / update
             $id = DB::table($table)->insertGetId(['name' => 'alice', 'val' => 10]);
