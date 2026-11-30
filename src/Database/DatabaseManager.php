@@ -55,6 +55,9 @@ class DatabaseManager
      */
     public static function closeConnection(string $name): void
     {
+        if (isset(self::$connections[$name]) && self::$connections[$name] instanceof AsyncMysqlPdo) {
+            self::$connections[$name]->close();
+        }
         unset(self::$connections[$name]);
     }
     
@@ -63,6 +66,11 @@ class DatabaseManager
      */
     public static function closeAll(): void
     {
+        foreach (self::$connections as $conn) {
+            if ($conn instanceof AsyncMysqlPdo) {
+                $conn->close();
+            }
+        }
         self::$connections = [];
     }
     
@@ -149,31 +157,11 @@ class DatabaseManager
     }
     
     /**
-     * 创建 MySQL PDO 连接
+     * 创建异步 MySQL 连接（基于 owner888/php-mysql，兼容 PDO 接口）
      */
     private static function createMysqlPdo(array $config): PDO
     {
-        $dsn = sprintf(
-            'mysql:host=%s;port=%d;dbname=%s;charset=%s',
-            $config['host'] ?? 'localhost',
-            $config['port'] ?? 3306,
-            $config['database'] ?? '',
-            $config['charset'] ?? 'utf8mb4'
-        );
-        
-        $pdo = new PDO(
-            $dsn,
-            $config['username'] ?? '',
-            $config['password'] ?? '',
-            [
-                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                PDO::ATTR_PERSISTENT => false,
-                (defined('Pdo\Mysql::ATTR_INIT_COMMAND') ? \Pdo\Mysql::ATTR_INIT_COMMAND : PDO::MYSQL_ATTR_INIT_COMMAND) => "SET NAMES {$config['charset']} COLLATE {$config['collation']}",
-            ]
-        );
-        
-        return $pdo;
+        return new AsyncMysqlPdo($config);
     }
     
     /**

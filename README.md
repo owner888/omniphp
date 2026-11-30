@@ -37,9 +37,10 @@ opened once per worker, and nothing assumes PHP-FPM's request-scoped lifecycle.
 - revolt/event-loop ^1.1
 - owner888/php-async ^1.0
 - owner888/php-http ^1.1
+- owner888/php-mysql ^1.0 (pure-PHP async MySQL driver via `AsyncMysqlPdo`; SQLite keeps PDO)
 - owner888/php-redis ^1.0 (pure-PHP async Redis client; `ext-redis` is no longer required)
 
-`Application::workerman()` always enables Workerman's Fiber event loop (the legacy `$fiber` opt-out has been removed). On PHP 8.6+, Revolt automatically uses the native `Io\Poll` driver when none of the `uv`, `ev` or `event` extensions is installed. PHP 8.4 and 8.5 continue to use Revolt's available fallback drivers. Synchronous PDO calls remain blocking regardless of the event-loop driver; HTTP (`owner888/php-http`) and Redis (`owner888/php-redis`) both run non-blocking on the Revolt scheduler.
+`Application::workerman()` always enables Workerman's Fiber event loop (the legacy `$fiber` opt-out has been removed). On PHP 8.6+, Revolt automatically uses the native `Io\Poll` driver when none of the `uv`, `ev` or `event` extensions is installed. PHP 8.4 and 8.5 continue to use Revolt's available fallback drivers. HTTP (`owner888/php-http`), Redis (`owner888/php-redis`), and MySQL (`owner888/php-mysql`) all run non-blocking on the Revolt scheduler; SQLite uses local PDO.
 
 ### HTTP client
 

@@ -47,6 +47,8 @@ class DB
             if ($driver === 'sqlite') {
                 $dsn = 'sqlite:' . (self::$config['database'] ?? ':memory:');
                 $pdo = new PDO($dsn, null, null, self::$config['options'] ?? []);
+            } elseif ($driver === 'mysql') {
+                $pdo = new AsyncMysqlPdo(self::$config);
             } else {
                 $dsn = sprintf(
                     '%s:host=%s;port=%d;dbname=%s;charset=%s',
@@ -108,6 +110,9 @@ class DB
      */
     public static function close(): void
     {
+        if (self::$pdo instanceof AsyncMysqlPdo) {
+            self::$pdo->close();
+        }
         self::$pdo = null;
         self::$inTransaction = false;
     }
@@ -174,27 +179,34 @@ class DB
             $config = self::$config;
             $driver = $config['driver'] ?? 'mysql';
             
-            // 根据驱动构建 DSN
-            $dsn = self::buildDsn($config);
-            
-            self::$pdo = new PDO(
-                $dsn,
-                $config['username'] ?? '',
-                $config['password'] ?? '',
-                [
-                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-                    // 禁用持久连接（在 Workerman 中不需要）
-                    PDO::ATTR_PERSISTENT => false,
-                ]
-            );
-            
-            // SQLite 特定配置
-            if ($driver === 'sqlite') {
-                self::$pdo->exec('PRAGMA foreign_keys = ON');
-                self::$pdo->exec('PRAGMA journal_mode = WAL');
-                self::$pdo->exec('PRAGMA synchronous = FULL');
-                self::$pdo->exec('PRAGMA busy_timeout = 5000');
+            if ($driver === 'mysql') {
+                if (self::$pdo instanceof AsyncMysqlPdo) {
+                    self::$pdo->close();
+                }
+                self::$pdo = new AsyncMysqlPdo($config);
+            } else {
+                // 根据驱动构建 DSN
+                $dsn = self::buildDsn($config);
+                
+                self::$pdo = new PDO(
+                    $dsn,
+                    $config['username'] ?? '',
+                    $config['password'] ?? '',
+                    [
+                        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                        // 禁用持久连接（在 Workerman 中不需要）
+                        PDO::ATTR_PERSISTENT => false,
+                    ]
+                );
+                
+                // SQLite 特定配置
+                if ($driver === 'sqlite') {
+                    self::$pdo->exec('PRAGMA foreign_keys = ON');
+                    self::$pdo->exec('PRAGMA journal_mode = WAL');
+                    self::$pdo->exec('PRAGMA synchronous = FULL');
+                    self::$pdo->exec('PRAGMA busy_timeout = 5000');
+                }
             }
             
             Logger::debug("[DB] reconnected successfully");
