@@ -53,6 +53,37 @@ final class QueryBuilderTest extends TestCase
         $this->assertSame([1, 2, 3, 10, 20], $q->getBindings());
     }
 
+    public function testOrNullConditions(): void
+    {
+        $q = $this->table()->whereNull('deleted_at')->orWhereNull('u.uid')
+            ->whereNotNull('email')->orWhereNotNull('phone');
+
+        $this->assertSame(
+            'SELECT * FROM "users" WHERE "deleted_at" IS NULL OR "u"."uid" IS NULL AND "email" IS NOT NULL OR "phone" IS NOT NULL',
+            $q->toSql()
+        );
+        $this->assertSame([], $q->getBindings());
+    }
+
+    public function testGroupedOrWhereNullForOrderClaim(): void
+    {
+        $this->pdo->exec('CREATE TABLE orders (id INTEGER PRIMARY KEY, utma TEXT, process INTEGER, uid TEXT)');
+        $this->pdo->exec("INSERT INTO orders VALUES (1, 'device', 2, ''), (2, 'device', 2, NULL), (3, 'device', 2, 'other'), (4, 'other-device', 2, NULL), (5, 'device', 0, NULL)");
+        $q = $this->table('orders')->where('utma', 'device')->where('process', 2)
+            ->where(function (QueryBuilder $sub) {
+                $sub->where('uid', '')->orWhereNull('uid');
+            });
+
+        $this->assertSame(
+            'SELECT * FROM "orders" WHERE "utma" = ? AND "process" = ? AND ("uid" = ? OR "uid" IS NULL)',
+            $q->toSql()
+        );
+        $this->assertSame(['device', 2, ''], $q->getBindings());
+        $this->assertSame(2, count($q->get()));
+        $this->assertSame(2, $q->update(['uid' => 'owner']));
+        $this->assertSame(['owner', 'owner', 'other', null, null], $this->pdo->query('SELECT uid FROM orders ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+    }
+
     public function testClosureNestsConditions(): void
     {
         $q = $this->table()

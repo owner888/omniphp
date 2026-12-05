@@ -112,6 +112,20 @@ $users = DB::table('users')
 $users = DB::table('users')
     ->whereNotNull('email_verified_at')
     ->get();
+
+// OR WHERE NULL（分组，避免 OR 影响前面的条件）
+$orders = DB::table('orders')
+    ->where('process', 2)
+    ->where(function ($q) {
+        $q->where('uid', '')->orWhereNull('uid');
+    })
+    ->get();
+
+// OR WHERE NOT NULL
+$users = DB::table('users')
+    ->whereNotNull('email_verified_at')
+    ->orWhereNotNull('phone_verified_at')
+    ->get();
 ```
 
 ### 选择字段

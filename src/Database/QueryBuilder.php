@@ -390,28 +390,42 @@ class QueryBuilder
      */
     public function whereNull(string $column): self
     {
-        $this->where[] = [
-            'type' => 'AND',
-            'column' => $this->escapeColumn($column),
-            'operator' => 'IS NULL',
-            'value' => null
-        ];
-        
-        return $this;
+        return $this->addNullCondition($column, 'AND', false);
     }
-    
+
+    /**
+     * OR WHERE NULL
+     */
+    public function orWhereNull(string $column): self
+    {
+        return $this->addNullCondition($column, 'OR', false);
+    }
+
     /**
      * WHERE NOT NULL
      */
     public function whereNotNull(string $column): self
     {
+        return $this->addNullCondition($column, 'AND', true);
+    }
+
+    /**
+     * OR WHERE NOT NULL
+     */
+    public function orWhereNotNull(string $column): self
+    {
+        return $this->addNullCondition($column, 'OR', true);
+    }
+
+    private function addNullCondition(string $column, string $type, bool $not): self
+    {
         $this->where[] = [
-            'type' => 'AND',
+            'type' => $type,
             'column' => $this->escapeColumn($column),
-            'operator' => 'IS NOT NULL',
+            'operator' => $not ? 'IS NOT NULL' : 'IS NULL',
             'value' => null
         ];
-        
+
         return $this;
     }
     
