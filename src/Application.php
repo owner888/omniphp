@@ -3,6 +3,8 @@
 namespace OmniPHP;
 
 use OmniPHP\Http\ClientLoop;
+use Owner888\Server\Process\SupervisorConfig;
+use Owner888\Server\ServerConfig;
 use Workerman\Worker;
 
 /**
@@ -78,6 +80,28 @@ final class Application
         Worker::$pidFile    = RUNTIME_PATH . "/{$name}.pid";
         Worker::$logFile    = RUNTIME_PATH . "/logs/{$name}.log";
         Worker::$stdoutFile = RUNTIME_PATH . "/logs/{$name}_stdout.log";
+    }
+
+    /**
+     * 构造 `owner888/php-server` 多进程监督配置：自动把 pid / log 落到 RUNTIME_PATH。
+     *
+     * 生成路径：{RUNTIME_PATH}/{name}.pid 与 {RUNTIME_PATH}/logs/{name}.log。
+     */
+    public static function fiberServerConfig(
+        string $name = 'php-server',
+        ?ServerConfig $server = null,
+        int $workers = 2,
+    ): SupervisorConfig {
+        if (!defined('RUNTIME_PATH')) {
+            throw new \RuntimeException('Application::fiberServerConfig() requires RUNTIME_PATH; call Application::boot() first');
+        }
+
+        return new SupervisorConfig(
+            server: $server ?? new ServerConfig(),
+            workers: $workers,
+            pidFile: RUNTIME_PATH . "/{$name}.pid",
+            logFile: RUNTIME_PATH . "/logs/{$name}.log",
+        );
     }
 
     /**
