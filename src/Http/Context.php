@@ -373,6 +373,18 @@ class Context
         $this->connection->send(new Response($status, $headers, $body));
         $this->aborted = true;
     }
+
+    /**
+     * 发送分块流式响应（Transfer-Encoding: chunked，带 Fiber 背压与断连早退）
+     *
+     * @param iterable<mixed> $chunks
+     * @param array<string, string|list<string>> $headers
+     */
+    public function stream(iterable $chunks, int $status = 200, array $headers = []): void
+    {
+        new StreamedResponse($chunks, $status, $headers)->send($this->connection);
+        $this->aborted = true;
+    }
     
     /**
      * 重定向
@@ -383,18 +395,19 @@ class Context
     }
     
     /**
-     * 发送文件
+     * 发送文件（复用 Workerman 原生 Response::withFile()：大文件自动分块 + 背压 + Content-Length + 扩展名 MIME）
+     *
+     * @param array<string, string|list<string>> $headers
      */
-    public function file(string $filepath): void
+    public function file(string $filepath, array $headers = []): void
     {
-        if (!file_exists($filepath)) {
+        if (!is_file($filepath) || !is_readable($filepath)) {
             $this->json(['error' => 'File not found'], 404);
             return;
         }
-        
-        $mimeType = mime_content_type($filepath) ?: 'application/octet-stream';
-        // Content-Length 由 Workerman Response::__toString 按 body 长度追加，这里不能再手设（会出现两份 → nginx 502）
-        $this->send(200, ['Content-Type' => $mimeType], file_get_contents($filepath));
+
+        $this->connection->send(new Response(200, $headers)->withFile($filepath));
+        $this->aborted = true;
     }
     
     // ===================================

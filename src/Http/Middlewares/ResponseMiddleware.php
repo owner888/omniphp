@@ -9,6 +9,7 @@ namespace OmniPHP\Http\Middlewares;
 
 use OmniPHP\Http\Middleware;
 use OmniPHP\Http\Context;
+use OmniPHP\Http\StreamedResponse;
 use Workerman\Protocols\Http\Response;
 
 class ResponseMiddleware implements Middleware
@@ -45,8 +46,8 @@ class ResponseMiddleware implements Middleware
             return null;
         }
         
-        // 如果是 Response 对象，不处理
-        if ($result instanceof Response) {
+        // 如果是 Response / StreamedResponse 对象，原样透传给 Kernel，不做 JSON 包装
+        if ($result instanceof Response || $result instanceof StreamedResponse) {
             return $result;
         }
         

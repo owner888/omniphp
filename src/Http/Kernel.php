@@ -16,9 +16,10 @@ use Workerman\Protocols\Http\Response;
  *   $http->onMessage = [Kernel::class, 'handle'];
  *
  * handler 返回值约定：
- *   - null      → handler 已自行发送响应（如 SSE / 文件流）
- *   - Response  → 原样发送，access log 记其真实状态码
- *   - array     → JSON 发送；含 'error' 键视为 404，其余 200（stripNulls 见 Context）
+ *   - null             → handler 已自行发送响应（如 SSE / 文件流）
+ *   - Response         → 原样发送，access log 记其真实状态码
+ *   - StreamedResponse → 流式分块发送（带 Fiber 背压与断连中止），access log 记其真实状态码
+ *   - array            → JSON 发送；含 'error' 键视为 404，其余 200（stripNulls 见 Context）
  */
 final class Kernel
 {
@@ -38,6 +39,12 @@ final class Kernel
 
             if ($result instanceof Response) {
                 $connection->send($result);
+                RequestLogger::end($request, $result->getStatusCode(), $startTime, $connection);
+                return;
+            }
+
+            if ($result instanceof StreamedResponse) {
+                $result->send($connection);
                 RequestLogger::end($request, $result->getStatusCode(), $startTime, $connection);
                 return;
             }
