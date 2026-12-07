@@ -189,6 +189,7 @@ PHP;
 
         $httpPort = $pickPort();
         $wsPort = $pickPort();
+        $tcpPort = $pickPort();
         $pidPath = $this->tempDir . '/multi_omni.pid';
         $logPath = $this->tempDir . '/multi_omni.log';
         $script = $this->tempDir . '/multi_omni_server.php';
@@ -204,6 +205,7 @@ use OmniPHP\\Http\\FiberServer;
 use OmniPHP\\Http\\Router;
 use Owner888\\Async\\AbortSignal;
 use Owner888\\Async\\Async;
+use Owner888\\Server\\Connection;
 use Owner888\\Server\\Http\\Request as ServerRequest;
 use Owner888\\Server\\Process\\SupervisorConfig;
 use Owner888\\Server\\ServerConfig;
@@ -220,6 +222,19 @@ FiberServer::addWebSocketService(
         }
     },
     count: 1,
+);
+
+FiberServer::addTcpService(
+    name: 'MQTT-Broker',
+    server: new ServerConfig(host: '127.0.0.1', port: {$tcpPort}, drainTimeout: 2.0),
+    handler: static function (Connection \$conn, AbortSignal \$stop): void {
+        \$line = \$conn->readUntil("\n", 1024, 5.0, \$stop);
+        if (\$line !== null) {
+            \$conn->write("MQTT-OK:{\$line}\n", 5.0);
+        }
+    },
+    count: 1,
+    protocol: 'mqtt',
 );
 
 FiberServer::addWorker(
@@ -253,19 +268,21 @@ PHP;
         };
 
         try {
-            // 1. start -d displays all 3 services
+            // 1. start -d displays all 4 services
             [$exit, $out] = $exec('php ' . escapeshellarg($script) . ' start -d');
             self::assertSame(0, $exit, "multi start -d failed: {$out}");
             self::assertStringContainsString('AI-HTTP-Server', $out);
             self::assertStringContainsString('IM-Chat-WS', $out);
+            self::assertStringContainsString('MQTT-Broker', $out);
             self::assertStringContainsString('Queue-Worker', $out);
 
-            // 2. status lists all 4 live workers
+            // 2. status lists all 5 live workers
             [$statusExit, $statusOut] = $exec('php ' . escapeshellarg($script) . ' status');
             self::assertSame(0, $statusExit);
-            self::assertStringContainsString('Active Workers: 4', $statusOut);
+            self::assertStringContainsString('Active Workers: 5', $statusOut);
             self::assertStringContainsString('AI-HTTP-Server', $statusOut);
             self::assertStringContainsString('IM-Chat-WS', $statusOut);
+            self::assertStringContainsString('MQTT-Broker', $statusOut);
             self::assertStringContainsString('Queue-Worker', $statusOut);
 
             // 3. HTTP service responds
@@ -288,7 +305,14 @@ PHP;
                 }
             });
 
-            // 5. Non-upgrade HTTP request to dedicated WS port gets 426 Upgrade Required
+            // 5. Generic TCP / MQTT service responds
+            $tcpSock = stream_socket_client("tcp://127.0.0.1:{$tcpPort}", $errno, $errstr, 3.0);
+            self::assertNotFalse($tcpSock);
+            fwrite($tcpSock, "PINGREQ\n");
+            self::assertSame("MQTT-OK:PINGREQ\n", fgets($tcpSock, 1024));
+            fclose($tcpSock);
+
+            // 6. Non-upgrade HTTP request to dedicated WS port gets 426 Upgrade Required
             $wsSock = stream_socket_client("tcp://127.0.0.1:{$wsPort}", $errno, $errstr, 3.0);
             self::assertNotFalse($wsSock);
             fwrite($wsSock, "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
@@ -296,7 +320,7 @@ PHP;
             fclose($wsSock);
             self::assertStringContainsString('426 Upgrade Required', $wsRaw);
 
-            // 6. stop
+            // 7. stop
             [$stopExit] = $exec('php ' . escapeshellarg($script) . ' stop');
             self::assertSame(0, $stopExit);
         } finally {

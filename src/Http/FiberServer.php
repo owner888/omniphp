@@ -8,6 +8,7 @@ use Closure;
 use OmniPHP\Logger;
 use Owner888\Async\AbortSignal;
 use Owner888\Async\Async;
+use Owner888\Server\Connection;
 use Owner888\Server\Http\HttpServer;
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
@@ -137,6 +138,38 @@ final class FiberServer
             protocol: 'ws',
             onWorkerStart: $onWorkerStart,
             onError: self::errorReporter(),
+        );
+    }
+
+    /**
+     * 注册自定义裸 TCP 协议服务组（如 MQTT Broker、内部二进制 RPC 等）。
+     *
+     * @param Closure(Connection, AbortSignal): void $handler
+     * @param ?Closure(int): void $onWorkerStart
+     * @param ?Closure(Throwable, Connection): void $onError
+     */
+    public static function addTcpService(
+        string $name,
+        ServerConfig $server,
+        Closure $handler,
+        int $count = 1,
+        string $protocol = 'tcp',
+        ?Closure $onWorkerStart = null,
+        ?Closure $onError = null,
+    ): void {
+        self::$extraServices[] = ServiceDefinition::tcp(
+            name: $name,
+            server: $server,
+            handler: $handler,
+            count: $count,
+            protocol: $protocol,
+            onWorkerStart: $onWorkerStart,
+            onError: $onError ?? static function (Throwable $e, Connection $conn): void {
+                Logger::error('[FiberServer][TCP] Unhandled ' . $e::class . ': ' . $e->getMessage(), [
+                    'peer' => $conn->remoteAddress,
+                    'file' => $e->getFile() . ':' . $e->getLine(),
+                ]);
+            },
         );
     }
 
