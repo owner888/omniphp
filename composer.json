@@ -34,9 +34,16 @@
         "owner888/php-http": "^1.1",
         "owner888/php-mysql": "^1.0",
         "owner888/php-redis": "^1.0",
+        "owner888/php-server": "^0.3",
         "revolt/event-loop": "^1.1",
         "workerman/workerman": "^5.2.4"
     },
+    "repositories": [
+        {
+            "type": "vcs",
+            "url": "https://github.com/owner888/php-server.git"
+        }
+    ],
     "require-dev": {
         "phpunit/phpunit": "^11.5"
     },
