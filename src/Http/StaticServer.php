@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace OmniPHP\Http;
 
+use Owner888\Server\Http\Request as ServerRequest;
+use Owner888\Server\Http\ResponseWriter;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request;
 use Workerman\Protocols\Http\Response as WorkermanResponse;
@@ -51,13 +53,13 @@ final class StaticServer
      * @return bool 是否成功接管并发送了静态响应
      */
     public static function serve(
-        TcpConnection $connection,
-        Request $request,
+        TcpConnection|ResponseWriter $connection,
+        Request|ServerRequest $request,
         string $prefix,
         string $dir,
         array $options = []
     ): bool {
-        $path = $request->path();
+        $path = $request instanceof ServerRequest ? $request->path : $request->path();
         $cleanPrefix = rtrim($prefix, '/');
 
         // 仅处理匹配前缀的请求 (空前缀代表根目录)
@@ -100,7 +102,7 @@ final class StaticServer
         if (!empty($options['etag'] ?? true)) {
             $ifNoneMatch = $request->header('if-none-match');
             if ($ifNoneMatch === $etag) {
-                $connection->send(new WorkermanResponse(304));
+                self::sendNotModified($connection);
                 return true;
             }
         }
@@ -110,14 +112,12 @@ final class StaticServer
 
         $headers = [
             'Content-Type' => $mime,
-            'Content-Length' => (string)$size,
             'ETag' => $etag,
             'Cache-Control' => $cacheControl,
             'Last-Modified' => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
         ];
 
-        $content = (string)file_get_contents($realFile);
-        $connection->send(new WorkermanResponse(200, $headers, $content));
+        self::sendStaticFile($connection, $realFile, $size, $headers);
 
         return true;
     }
@@ -126,8 +126,8 @@ final class StaticServer
      * 单文件直出服务 (例如 /favicon.ico 或 /index.html)
      */
     public static function serveFile(
-        TcpConnection $connection,
-        Request $request,
+        TcpConnection|ResponseWriter $connection,
+        Request|ServerRequest $request,
         string $filepath,
         array $options = []
     ): bool {
@@ -143,7 +143,7 @@ final class StaticServer
         if (!empty($options['etag'] ?? true)) {
             $ifNoneMatch = $request->header('if-none-match');
             if ($ifNoneMatch === $etag) {
-                $connection->send(new WorkermanResponse(304));
+                self::sendNotModified($connection);
                 return true;
             }
         }
@@ -153,16 +153,40 @@ final class StaticServer
 
         $headers = [
             'Content-Type' => $mime,
-            'Content-Length' => (string)$size,
             'ETag' => $etag,
             'Cache-Control' => $cacheControl,
             'Last-Modified' => gmdate('D, d M Y H:i:s', $mtime) . ' GMT',
         ];
 
-        $content = (string)file_get_contents($realFile);
-        $connection->send(new WorkermanResponse(200, $headers, $content));
+        self::sendStaticFile($connection, $realFile, $size, $headers);
 
         return true;
+    }
+
+    private static function sendNotModified(TcpConnection|ResponseWriter $connection): void
+    {
+        if ($connection instanceof ResponseWriter) {
+            $connection->send('', 304);
+            return;
+        }
+        $connection->send(new WorkermanResponse(304));
+    }
+
+    /** @param array<string, string> $headers */
+    private static function sendStaticFile(
+        TcpConnection|ResponseWriter $connection,
+        string $realFile,
+        int $size,
+        array $headers,
+    ): void {
+        if ($connection instanceof ResponseWriter) {
+            // 原生常量内存流式发静态文件（ResponseWriter::file() 自动设置精确 Content-Length）
+            $connection->file($realFile, $headers);
+            return;
+        }
+        $headers['Content-Length'] = (string)$size;
+        $content = (string)file_get_contents($realFile);
+        $connection->send(new WorkermanResponse(200, $headers, $content));
     }
 
     /**

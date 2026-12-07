@@ -28,15 +28,15 @@ class CorsMiddleware implements Middleware
     
     public function handle(Context $ctx, callable $next): mixed
     {
-        // 处理 OPTIONS 预检请求
+        // 处理 OPTIONS 预检请求（统一走 Context::send，同时兼容 Workerman 与 php-server）
         if ($ctx->method() === 'OPTIONS') {
-            $ctx->connection()->send(new Response(200, [
+            $ctx->send(200, [
                 'Access-Control-Allow-Origin' => $this->config['allow_origin'],
                 'Access-Control-Allow-Methods' => $this->config['allow_methods'],
                 'Access-Control-Allow-Headers' => $this->config['allow_headers'],
                 'Access-Control-Max-Age' => (string) $this->config['max_age'],
                 'Access-Control-Allow-Credentials' => $this->config['allow_credentials'] ? 'true' : 'false',
-            ], ''));
+            ], '');
             return null;
         }
         

@@ -8,22 +8,34 @@
 namespace OmniPHP\Http;
 
 use OmniPHP\View\ViewEngine;
+use Owner888\Async\AbortSignal;
+use Owner888\Server\Http\Request as ServerRequest;
+use Owner888\Server\Http\RequestBody;
+use Owner888\Server\Http\ResponseWriter;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request;
 use Workerman\Protocols\Http\Response;
 
 class Context
 {
-    private TcpConnection $connection;
-    private Request $request;
+    private TcpConnection|ResponseWriter $connection;
+    private Request|ServerRequest $request;
     private array $params;
     private array $data = [];
     private bool $aborted = false;
     private ?ViewEngine $viewEngine = null;
     private ?int $pendingStatus = null;
+    private ?string $cachedRawBody = null;
+    /** @var ?array<string, mixed> */
+    private ?array $cachedPost = null;
+    /** @var ?array<string, string> */
+    private ?array $cachedCookies = null;
     
-    public function __construct(TcpConnection $connection, Request $request, array $params = [])
-    {
+    public function __construct(
+        TcpConnection|ResponseWriter $connection,
+        Request|ServerRequest $request,
+        array $params = []
+    ) {
         $this->connection = $connection;
         $this->request = $request;
         $this->params = $params;
@@ -91,6 +103,9 @@ class Context
      */
     public function query(?string $key = null, mixed $default = null): mixed
     {
+        if ($this->request instanceof ServerRequest) {
+            return $key === null ? $this->request->query : ($this->request->query[$key] ?? $default);
+        }
         if ($key === null) {
             return $this->request->get();
         }
@@ -102,6 +117,10 @@ class Context
      */
     public function post(?string $key = null, mixed $default = null): mixed
     {
+        if ($this->request instanceof ServerRequest) {
+            $post = $this->parseServerPost();
+            return $key === null ? $post : ($post[$key] ?? $default);
+        }
         if ($key === null) {
             return $this->request->post();
         }
@@ -114,13 +133,13 @@ class Context
     public function input(string $key, mixed $default = null): mixed
     {
         // 1. 先检查 POST
-        $value = $this->request->post($key);
+        $value = $this->post($key);
         if ($value !== null) {
             return $value;
         }
         
         // 2. 再检查 GET
-        $value = $this->request->get($key);
+        $value = $this->query($key);
         if ($value !== null) {
             return $value;
         }
@@ -142,13 +161,13 @@ class Context
         $data = [];
         
         // 合并 GET 参数
-        $get = $this->request->get();
+        $get = $this->query();
         if (is_array($get)) {
             $data = array_merge($data, $get);
         }
         
         // 合并 POST 参数
-        $post = $this->request->post();
+        $post = $this->post();
         if (is_array($post)) {
             $data = array_merge($data, $post);
         }
@@ -161,14 +180,33 @@ class Context
         
         return $data;
     }
+
+    /**
+     * 获取原始请求体字符串（在 php-server 下惰性读取并缓存，不触发整包二次拷贝）
+     */
+    public function rawBody(): string
+    {
+        if ($this->request instanceof ServerRequest) {
+            return $this->cachedRawBody ??= $this->request->body->all();
+        }
+        return (string) $this->request->rawBody();
+    }
+
+    /**
+     * 获取流式请求体（仅在 owner888/php-server 驱动下可用，用于零整包拷贝流式上传）
+     */
+    public function requestBody(): ?RequestBody
+    {
+        return $this->request instanceof ServerRequest ? $this->request->body : null;
+    }
     
     /**
      * 获取 JSON 请求体
      */
     public function jsonBody(): mixed
     {
-        $body = $this->request->rawBody();
-        return $body ? json_decode($body, true) : null;
+        $body = $this->rawBody();
+        return $body !== '' ? json_decode($body, true) : null;
     }
     
     /**
@@ -176,6 +214,16 @@ class Context
      */
     public function header(?string $key = null, mixed $default = null): mixed
     {
+        if ($this->request instanceof ServerRequest) {
+            if ($key === null) {
+                $flat = [];
+                foreach ($this->request->headers as $name => $values) {
+                    $flat[$name] = $values[0] ?? '';
+                }
+                return $flat;
+            }
+            return $this->request->header($key, is_string($default) ? $default : null) ?? $default;
+        }
         if ($key === null) {
             return $this->request->header();
         }
@@ -195,7 +243,9 @@ class Context
      */
     public function method(): string
     {
-        return $this->request->method();
+        return $this->request instanceof ServerRequest
+            ? $this->request->method
+            : $this->request->method();
     }
     
     /**
@@ -203,7 +253,9 @@ class Context
      */
     public function path(): string
     {
-        return $this->request->path();
+        return $this->request instanceof ServerRequest
+            ? $this->request->path
+            : $this->request->path();
     }
     
     /**
@@ -211,7 +263,9 @@ class Context
      */
     public function uri(): string
     {
-        return $this->request->uri();
+        return $this->request instanceof ServerRequest
+            ? $this->request->target
+            : $this->request->uri();
     }
     
     /**
@@ -219,6 +273,10 @@ class Context
      */
     public function cookie(?string $key = null, mixed $default = null): mixed
     {
+        if ($this->request instanceof ServerRequest) {
+            $cookies = $this->parseServerCookies();
+            return $key === null ? $cookies : ($cookies[$key] ?? $default);
+        }
         if ($key === null) {
             return $this->request->cookie();
         }
@@ -230,8 +288,16 @@ class Context
      */
     public function ip(): string
     {
-        return $this->request->header('x-real-ip')
-            ?: $this->connection->getRemoteIp();
+        $realIp = $this->header('x-real-ip');
+        if (is_string($realIp) && $realIp !== '') {
+            return $realIp;
+        }
+        if ($this->request instanceof ServerRequest) {
+            return self::extractPeerIp($this->request->remoteAddress);
+        }
+        return $this->connection instanceof TcpConnection
+            ? $this->connection->getRemoteIp()
+            : '';
     }
     
     /**
@@ -239,7 +305,17 @@ class Context
      */
     public function countryCode(): string
     {
-        return $this->request->header('x-real-country-short') ?? '';
+        return (string) ($this->header('x-real-country-short') ?? '');
+    }
+
+    /**
+     * 获取客户端断连取消信号（在 php-server 下原生透传 Connection::$signal）
+     */
+    public function signal(): AbortSignal
+    {
+        return $this->request instanceof ServerRequest
+            ? $this->request->signal
+            : AbortSignal::never();
     }
     
     // ===================================
@@ -370,7 +446,11 @@ class Context
      */
     public function send(int $status, array $headers, string $body): void
     {
-        $this->connection->send(new Response($status, $headers, $body));
+        if ($this->connection instanceof ResponseWriter) {
+            $this->connection->send($body, $status, $headers);
+        } else {
+            $this->connection->send(new Response($status, $headers, $body));
+        }
         $this->aborted = true;
     }
 
@@ -382,7 +462,47 @@ class Context
      */
     public function stream(iterable $chunks, int $status = 200, array $headers = []): void
     {
-        new StreamedResponse($chunks, $status, $headers)->send($this->connection);
+        if ($this->connection instanceof ResponseWriter) {
+            $this->connection->stream($chunks, $status, $headers);
+        } else {
+            new StreamedResponse($chunks, $status, $headers)->send($this->connection);
+        }
+        $this->aborted = true;
+    }
+
+    /**
+     * 发送 SSE 事件流（在 owner888/php-server 驱动下原生直通 ResponseWriter::sse()）
+     *
+     * @param iterable<mixed> $events
+     * @param array<string, string|list<string>> $headers
+     */
+    public function sse(iterable $events, array $headers = [], int $status = 200): void
+    {
+        if ($this->connection instanceof ResponseWriter) {
+            $this->connection->sse($events, $headers, $status);
+            $this->aborted = true;
+            return;
+        }
+
+        // Workerman 兼容兜底
+        $sseHeaders = array_merge([
+            'Content-Type' => 'text/event-stream',
+            'Cache-Control' => 'no-cache',
+            'X-Accel-Buffering' => 'no',
+            'Connection' => 'close',
+        ], $headers);
+        $this->connection->send(new Response($status, $sseHeaders, ''));
+        foreach ($events as $event) {
+            if ($this->connection->getStatus() !== TcpConnection::STATUS_ESTABLISHED) {
+                break;
+            }
+            if (is_array($event)) {
+                $this->connection->send(new \Workerman\Protocols\Http\ServerSentEvents($event));
+            } elseif (is_string($event) && $event !== '') {
+                $this->connection->send(new \Workerman\Protocols\Http\ServerSentEvents(['data' => $event]));
+            }
+        }
+        $this->connection->close();
         $this->aborted = true;
     }
     
@@ -395,7 +515,7 @@ class Context
     }
     
     /**
-     * 发送文件（复用 Workerman 原生 Response::withFile()：大文件自动分块 + 背压 + Content-Length + 扩展名 MIME）
+     * 发送文件（php-server 下走原生常量内存流式 ResponseWriter::file()；Workerman 下走 Response::withFile()）
      *
      * @param array<string, string|list<string>> $headers
      */
@@ -406,7 +526,11 @@ class Context
             return;
         }
 
-        $this->connection->send(new Response(200, $headers)->withFile($filepath));
+        if ($this->connection instanceof ResponseWriter) {
+            $this->connection->file($filepath, $headers);
+        } else {
+            $this->connection->send(new Response(200, $headers)->withFile($filepath));
+        }
         $this->aborted = true;
     }
     
@@ -540,18 +664,80 @@ class Context
     // ===================================
     
     /**
-     * 获取原始连接对象
+     * 获取原始连接/响应写器对象
      */
-    public function connection(): TcpConnection
+    public function connection(): TcpConnection|ResponseWriter
     {
         return $this->connection;
+    }
+
+    /**
+     * 获取原生 php-server ResponseWriter（仅在 FiberServer 驱动下非空）
+     */
+    public function writer(): ?ResponseWriter
+    {
+        return $this->connection instanceof ResponseWriter ? $this->connection : null;
     }
     
     /**
      * 获取原始请求对象
      */
-    public function request(): Request
+    public function request(): Request|ServerRequest
     {
         return $this->request;
+    }
+
+    /** @return array<string, mixed> */
+    private function parseServerPost(): array
+    {
+        if ($this->cachedPost !== null) {
+            return $this->cachedPost;
+        }
+        $this->cachedPost = [];
+        $contentType = strtolower((string) ($this->header('content-type') ?? ''));
+        if (str_contains($contentType, 'application/x-www-form-urlencoded')) {
+            parse_str($this->rawBody(), $parsed);
+            $this->cachedPost = $parsed;
+        }
+        return $this->cachedPost;
+    }
+
+    /** @return array<string, string> */
+    private function parseServerCookies(): array
+    {
+        if ($this->cachedCookies !== null) {
+            return $this->cachedCookies;
+        }
+        $this->cachedCookies = [];
+        if (!$this->request instanceof ServerRequest) {
+            return $this->cachedCookies;
+        }
+        foreach ($this->request->headerValues('cookie') as $header) {
+            foreach (explode(';', $header) as $pair) {
+                $eq = strpos($pair, '=');
+                if ($eq === false) {
+                    continue;
+                }
+                $k = trim(substr($pair, 0, $eq));
+                $v = urldecode(trim(substr($pair, $eq + 1)));
+                if ($k !== '') {
+                    $this->cachedCookies[$k] = $v;
+                }
+            }
+        }
+        return $this->cachedCookies;
+    }
+
+    private static function extractPeerIp(string $remoteAddress): string
+    {
+        if ($remoteAddress === '') {
+            return '';
+        }
+        if (str_starts_with($remoteAddress, '[')) {
+            $end = strpos($remoteAddress, ']');
+            return $end !== false ? substr($remoteAddress, 1, $end - 1) : $remoteAddress;
+        }
+        $colon = strrpos($remoteAddress, ':');
+        return $colon !== false ? substr($remoteAddress, 0, $colon) : $remoteAddress;
     }
 }

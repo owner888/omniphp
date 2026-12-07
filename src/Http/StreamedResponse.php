@@ -7,6 +7,7 @@ namespace OmniPHP\Http;
 use Fiber;
 use OmniPHP\Logger;
 use Owner888\Async\Deferred;
+use Owner888\Server\Http\ResponseWriter;
 use RuntimeException;
 use Stringable;
 use Throwable;
@@ -56,10 +57,19 @@ final class StreamedResponse
     }
 
     /**
-     * 将分块流写入 Workerman TCP 连接（带 Fiber 背压与断连早退）。
+     * 将分块流写入 `ResponseWriter`（原生 Fiber 背压直通）或 Workerman `TcpConnection`。
      */
-    public function send(TcpConnection $connection): void
+    public function send(TcpConnection|ResponseWriter $connection): void
     {
+        if ($connection instanceof ResponseWriter) {
+            $iterable = $this->chunks;
+            $this->chunks = null;
+            if ($iterable !== null) {
+                $connection->stream($iterable, $this->status, $this->headers);
+            }
+            return;
+        }
+
         if ($connection->getStatus() !== TcpConnection::STATUS_ESTABLISHED) {
             return;
         }

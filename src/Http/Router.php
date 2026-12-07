@@ -11,6 +11,8 @@
 
 namespace OmniPHP\Http;
 
+use Owner888\Server\Http\Request as ServerRequest;
+use Owner888\Server\Http\ResponseWriter;
 use Workerman\Connection\TcpConnection;
 use Workerman\Protocols\Http\Request;
 
@@ -25,7 +27,7 @@ class Router
     private static ?ExceptionHandler $exceptionHandler = null;
     /** @var class-string<Context>|null 自定义 Context 类名 */
     private static ?string $contextClass = null;
-    /** @var (callable(TcpConnection, Request, array): Context)|null 自定义 Context 工厂 */
+    /** @var (callable(TcpConnection|ResponseWriter, Request|ServerRequest, array): Context)|null 自定义 Context 工厂 */
     private static mixed $contextFactory = null;
     
     /**
@@ -107,7 +109,7 @@ class Router
     /**
      * 设置自定义 HTTP Context 构造工厂闭包
      *
-     * @param callable(TcpConnection, Request, array): Context $factory
+     * @param callable(TcpConnection|ResponseWriter, Request|ServerRequest, array): Context $factory
      */
     public static function setContextFactory(callable $factory): void
     {
@@ -119,8 +121,11 @@ class Router
      *
      * @param array<string, mixed> $params
      */
-    public static function createContext(TcpConnection $connection, Request $request, array $params = []): Context
-    {
+    public static function createContext(
+        TcpConnection|ResponseWriter $connection,
+        Request|ServerRequest $request,
+        array $params = []
+    ): Context {
         if (self::$contextFactory !== null) {
             return (self::$contextFactory)($connection, $request, $params);
         }
@@ -250,10 +255,11 @@ class Router
      * 
      * @return mixed 处理结果，null 表示需要流式处理（已发送响应）
      */
-    public static function dispatch(TcpConnection $connection, Request $request): mixed
+    public static function dispatch(TcpConnection|ResponseWriter $connection, Request|ServerRequest $request): mixed
     {
-        $method = $request->method();
-        $path = preg_replace('#/+#', '/', $request->path());
+        $method = $request instanceof ServerRequest ? $request->method : $request->method();
+        $rawPath = $request instanceof ServerRequest ? $request->path : $request->path();
+        $path = preg_replace('#/+#', '/', $rawPath);
         
         // 安全检查：防止路径遍历攻击
         if (self::containsPathTraversal($path)) {
