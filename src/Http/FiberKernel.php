@@ -8,44 +8,41 @@ use OmniPHP\Logger;
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
 use Throwable;
-use Workerman\Protocols\Http\Request as WorkermanRequest;
 use Workerman\Protocols\Http\Response;
 
 /**
- * 基于 `owner888/php-server` 的 Fiber 原生 HTTP 内核（对标 Workerman 版 `Kernel`）。
+ * 基于 `owner888/php-server` 的原生 Fiber HTTP 内核（零临时适配层、零请求体二次拷贝）。
  *
- * 将 `Owner888\Server\Http\Request` / `ResponseWriter` 无缝桥接到 OmniPHP 既有
- * `Router`、`Middleware`、`Context`、`StaticServer`、`StreamedResponse` 与 `RequestLogger`，
- * 业务 Handler 零代码修改即可运行在 `owner888/php-server` 上。
+ * 直接将 `Owner888\Server\Http\Request` 与 `ResponseWriter` 交给 `Router` / `Context` /
+ * `StaticServer` / `StreamedResponse` 与 `RequestLogger`，原生支持流式请求体、流式响应、
+ * SSE 与常量内存文件传输。
  */
 final class FiberKernel
 {
     public static function handle(ServerRequest $request, ResponseWriter $writer): void
     {
-        $conn = new FiberConnection($request, $writer);
-        $wmRequest = self::toWorkermanRequest($request, $conn);
-        $startTime = RequestLogger::start($wmRequest);
+        $startTime = RequestLogger::start($request);
 
         try {
-            $result = Router::dispatch($conn, $wmRequest);
+            $result = Router::dispatch($writer, $request);
 
             if ($result === null) {
                 if (!$writer->isFinished() && $writer->headersSent()) {
                     $writer->end();
                 }
-                RequestLogger::end($wmRequest, $conn->lastStatusCode(), $startTime, $conn);
-                return;
-            }
-
-            if ($result instanceof Response) {
-                $conn->send($result);
-                RequestLogger::end($wmRequest, $result->getStatusCode(), $startTime, $conn);
+                RequestLogger::end($request, 200, $startTime, $writer);
                 return;
             }
 
             if ($result instanceof StreamedResponse) {
-                $result->send($conn);
-                RequestLogger::end($wmRequest, $result->getStatusCode(), $startTime, $conn);
+                $result->send($writer);
+                RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
+                return;
+            }
+
+            if ($result instanceof Response) {
+                self::writeWorkermanResponse($writer, $result);
+                RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
                 return;
             }
 
@@ -56,7 +53,7 @@ final class FiberKernel
                 $statusCode,
                 ['Content-Type' => 'application/json; charset=utf-8'],
             );
-            RequestLogger::end($wmRequest, $statusCode, $startTime, $conn);
+            RequestLogger::end($request, $statusCode, $startTime, $writer);
         } catch (Throwable $e) {
             Logger::error('[FiberKernel] Unhandled ' . $e::class . ': ' . $e->getMessage(), [
                 'path' => $request->path,
@@ -69,36 +66,33 @@ final class FiberKernel
                     ['Content-Type' => 'application/json; charset=utf-8'],
                 );
             }
-            RequestLogger::end($wmRequest, 500, $startTime, $conn);
-        } finally {
-            $conn->detach();
+            RequestLogger::end($request, 500, $startTime, $writer);
         }
     }
 
     /**
-     * 将 `owner888/php-server` 的流式 Request 适配为 Workerman Request，保持既有 Context API 100% 兼容。
+     * 兼容直接返回 `Workerman\Protocols\Http\Response` 的存量 Handler（如 ExceptionHandler / 静态响应）。
      */
-    private static function toWorkermanRequest(ServerRequest $request, FiberConnection $conn): WorkermanRequest
+    private static function writeWorkermanResponse(ResponseWriter $writer, Response $response): void
     {
-        $body = $request->body->all();
-        $head = "{$request->method} {$request->target} HTTP/{$request->protocolVersion}\r\n";
-
-        foreach ($request->headers as $name => $values) {
-            // body 已由 php-server 解码完毕，移除 chunked 头并统一写精确 Content-Length
-            if ($name === 'transfer-encoding' || $name === 'content-length') {
+        $headers = [];
+        foreach ($response->getHeaders() as $name => $value) {
+            $key = (string) $name;
+            $lower = strtolower($key);
+            if ($lower === 'content-length' || $lower === 'transfer-encoding') {
                 continue;
             }
-            foreach ($values as $value) {
-                $head .= "{$name}: {$value}\r\n";
-            }
+            $headers[$key] = is_array($value)
+                ? array_values(array_map(static fn (mixed $v): string => (string) $v, $value))
+                : (string) $value;
         }
 
-        if ($body !== '') {
-            $head .= 'content-length: ' . strlen($body) . "\r\n";
+        if ($response->file !== null && isset($response->file['file'])) {
+            $writer->status($response->getStatusCode());
+            $writer->file((string) $response->file['file'], $headers);
+            return;
         }
 
-        $wmRequest = new WorkermanRequest($head . "\r\n" . $body);
-        $wmRequest->connection = $conn;
-        return $wmRequest;
+        $writer->send($response->rawBody(), $response->getStatusCode(), $headers);
     }
 }

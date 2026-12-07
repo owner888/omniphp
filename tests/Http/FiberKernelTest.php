@@ -76,6 +76,27 @@ final class FiberKernelTest extends TestCase
             $ctx->file($filePath);
         });
 
+        Router::post('/stream-upload', static function (Context $ctx): array {
+            $body = $ctx->requestBody();
+            self::assertNotNull($body);
+            $chunks = [];
+            foreach ($body as $chunk) {
+                $chunks[] = $chunk;
+            }
+            return ['chunks' => $chunks, 'cookie' => $ctx->cookie('sid')];
+        });
+
+        Router::get('/sse', static function (Context $ctx): void {
+            $ctx->sse((static function (): Generator {
+                yield ['event' => 'tip', 'data' => 'working'];
+                yield 'final';
+            })());
+        });
+
+        Router::any('/preflight', static fn (Context $ctx): array => ['ok' => true]);
+
+        Router::staticFile('/static.txt', $filePath);
+
         Router::get('/boom', static function (Context $ctx): array {
             throw new RuntimeException('boom inside handler');
         });
@@ -135,7 +156,67 @@ final class FiberKernelTest extends TestCase
                     $s3->close();
                 }
 
-                // 4. 异常隔离返回 500
+                // 4. 零拷贝流式 chunked 上传 + Cookie 解析
+                $sUpload = Socket::connect('127.0.0.1', $port);
+                try {
+                    $sUpload->write(
+                        "POST /stream-upload HTTP/1.1\r\nHost: 127.0.0.1\r\nCookie: sid=abc123\r\n"
+                        . "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+                        . "5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n",
+                    );
+                    $rUpload = self::readRawHttp($sUpload);
+                    $jUpload = json_decode($rUpload['body'], true);
+                    self::assertSame(['hello', ' world'], $jUpload['data']['chunks']);
+                    self::assertSame('abc123', $jUpload['data']['cookie']);
+                } finally {
+                    $sUpload->close();
+                }
+
+                // 5. 原生 SSE
+                $sSse = Socket::connect('127.0.0.1', $port);
+                try {
+                    $sSse->write("GET /sse HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+                    $rawSse = self::readAll($sSse);
+                    self::assertStringContainsString('Content-Type: text/event-stream', $rawSse);
+                    self::assertStringContainsString("event: tip\ndata: working\n\ndata: final\n\n", $rawSse);
+                } finally {
+                    $sSse->close();
+                }
+
+                // 6. CORS OPTIONS 预检（不依赖 Workerman TcpConnection）
+                $sOpt = Socket::connect('127.0.0.1', $port);
+                try {
+                    $sOpt->write("OPTIONS /preflight HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    $rOpt = self::readRawHttp($sOpt);
+                    self::assertStringContainsString('HTTP/1.1 200 OK', $rOpt['head']);
+                    self::assertStringContainsString('Access-Control-Allow-Origin: *', $rOpt['head']);
+                } finally {
+                    $sOpt->close();
+                }
+
+                // 7. StaticServer 直出 + ETag 304
+                $sStatic = Socket::connect('127.0.0.1', $port);
+                try {
+                    $sStatic->write("GET /static.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                    $rStatic = self::readRawHttp($sStatic);
+                    self::assertStringContainsString('HTTP/1.1 200 OK', $rStatic['head']);
+                    self::assertSame('omniphp-on-php-server', $rStatic['body']);
+                    preg_match('/ETag:\s*(\S+)/i', $rStatic['head'], $etagMatch);
+                    self::assertNotEmpty($etagMatch[1] ?? '');
+
+                    $s304 = Socket::connect('127.0.0.1', $port);
+                    try {
+                        $s304->write("GET /static.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nIf-None-Match: {$etagMatch[1]}\r\nConnection: close\r\n\r\n");
+                        $r304 = self::readRawHttp($s304);
+                        self::assertStringContainsString('HTTP/1.1 304 Not Modified', $r304['head']);
+                    } finally {
+                        $s304->close();
+                    }
+                } finally {
+                    $sStatic->close();
+                }
+
+                // 8. 异常隔离返回 500
                 $s4 = Socket::connect('127.0.0.1', $port);
                 try {
                     $s4->write("GET /boom HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
