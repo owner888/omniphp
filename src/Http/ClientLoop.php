@@ -68,6 +68,12 @@ final class ClientLoop implements Scheduler
     }
 
     #[\Override]
+    public function repeat(float $seconds, Closure $callback): string
+    {
+        return $this->driver()->repeat($seconds, static fn (string $id) => $callback());
+    }
+
+    #[\Override]
     public function onReadable($stream, Closure $callback): string
     {
         return $this->driver()->onReadable($stream, static fn (string $id, $ready) => $callback($ready));
