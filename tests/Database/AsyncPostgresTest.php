@@ -242,6 +242,20 @@ final class AsyncPostgresTest extends TestCase
         self::assertSame('PostgreSQL 18 Async', DB::table('omniphp_pg_test.articles')->where('slug', 'pg-18')->value('title'));
         DB::table('omniphp_pg_test.articles')->where('slug', 'ignored-new')->delete();
 
+        // Raw PDO INSERT (without RETURNING) populates lastInsertId() via session-scoped lastval()
+        $pdo = DB::connection();
+        $rawStmt = $pdo->prepare('INSERT INTO omniphp_pg_test.articles (slug, title, views) VALUES (?, ?, ?)');
+        $rawStmt->execute(['raw-pdo-1', 'Raw PDO Insert', 3]);
+        $rawId1 = (int) $pdo->lastInsertId();
+        self::assertGreaterThan(2, $rawId1);
+
+        $pdo->beginTransaction();
+        $rawStmt->execute(['raw-pdo-2', 'Raw PDO Insert In Tx', 4]);
+        $rawId2 = (int) $pdo->lastInsertId();
+        self::assertSame($rawId1 + 1, $rawId2);
+        $pdo->rollBack();
+        DB::table('omniphp_pg_test.articles')->where('slug', 'raw-pdo-1')->delete();
+
         // Upsert (ON CONFLICT DO UPDATE with UpsertValue::increment & overwrite)
         DB::table('omniphp_pg_test.articles')->upsert(
             [

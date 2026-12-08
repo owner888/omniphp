@@ -103,18 +103,31 @@ class AsyncPostgresPdo extends PDO
         ?AbortSignal $signal = null,
     ): PostgresResult {
         $txConn = $this->currentTxConnection();
-        $result = ClientLoop::run(function () use ($txConn, $sql, $params, $paramTypes, $timeout, $signal): PostgresResult {
+        $isInsert = preg_match('/^\s*INSERT\s+INTO\b/i', $sql) === 1;
+        $capturedInsertId = null;
+
+        $result = ClientLoop::run(function () use ($txConn, $sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
+            $exec = static function (PostgresConnection $conn, bool $inTx) use ($sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
+                $res = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
+                if ($res->lastInsertId !== null && $res->lastInsertId !== '') {
+                    $capturedInsertId = $res->lastInsertId;
+                } elseif ($isInsert && $res->affectedRows > 0) {
+                    $capturedInsertId = self::fetchLastVal($conn, $inTx, $timeout, $signal);
+                }
+                return $res;
+            };
+
             if ($txConn !== null) {
-                return $txConn->query($sql, $params, $timeout, $signal, $paramTypes);
+                return $exec($txConn, true);
             }
             return $this->pool->withConnection(
-                static fn (PostgresConnection $conn): PostgresResult => $conn->query($sql, $params, $timeout, $signal, $paramTypes),
+                static fn (PostgresConnection $conn): PostgresResult => $exec($conn, false),
                 $signal,
             );
         });
 
-        if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
-            $this->recordInsertId($result->lastInsertId);
+        if ($capturedInsertId !== null && $capturedInsertId !== '') {
+            $this->recordInsertId($capturedInsertId);
         }
 
         return $result;
@@ -339,6 +352,44 @@ class AsyncPostgresPdo extends PDO
             $this->fiberInsertIds[$fiber] = $id;
         } else {
             $this->rootInsertId = $id;
+        }
+    }
+
+    /**
+     * Safely query PostgreSQL's session-scoped lastval() on the exact connection that ran INSERT.
+     * Inside a transaction, uses a savepoint so sequence-less tables (SQLSTATE 55000) never abort the tx.
+     */
+    private static function fetchLastVal(
+        PostgresConnection $conn,
+        bool $inTx,
+        ?float $timeout,
+        ?AbortSignal $signal,
+    ): ?string {
+        try {
+            if ($inTx) {
+                $conn->query('SAVEPOINT _omniphp_lastval', [], $timeout, $signal);
+            }
+            $lv = $conn->query('SELECT lastval() AS val', [], $timeout, $signal);
+            if ($inTx) {
+                $conn->query('RELEASE SAVEPOINT _omniphp_lastval', [], $timeout, $signal);
+            }
+            $val = $lv->rows[0]['val'] ?? null;
+            return $val !== null ? (string) $val : null;
+        } catch (PDOException $e) {
+            $state = (string) ($e->errorInfo[0] ?? '');
+            if ($inTx) {
+                try {
+                    $conn->query('ROLLBACK TO SAVEPOINT _omniphp_lastval', [], $timeout, $signal);
+                    $conn->query('RELEASE SAVEPOINT _omniphp_lastval', [], $timeout, $signal);
+                } catch (\Throwable) {
+                    // Best-effort cleanup
+                }
+            }
+            // 55000: lastval is not yet defined in this session (table without identity/sequence)
+            if ($state === '55000') {
+                return null;
+            }
+            return null;
         }
     }
 }
