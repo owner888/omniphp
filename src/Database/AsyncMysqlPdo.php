@@ -28,6 +28,7 @@ class AsyncMysqlPdo extends PDO
 {
     private readonly MysqlClient $client;
     private int $defaultFetchMode = PDO::FETCH_ASSOC;
+    private ?string $serverVersion = null;
 
     /** @var WeakMap<Fiber, object> RAII guards ensuring abandoned transactions release their pool slot on Fiber GC */
     private WeakMap $fiberTransactions;
@@ -247,6 +248,7 @@ class AsyncMysqlPdo extends PDO
             PDO::ATTR_DEFAULT_FETCH_MODE => $this->defaultFetchMode,
             PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
             PDO::ATTR_SERVER_INFO => $this->checkServerInfo(),
+            PDO::ATTR_SERVER_VERSION => $this->queryServerVersion(),
             default => null,
         };
     }
@@ -274,6 +276,19 @@ class AsyncMysqlPdo extends PDO
         } catch (MysqlError $e) {
             throw self::toPdoException($e);
         }
+    }
+
+    private function queryServerVersion(): string
+    {
+        if ($this->serverVersion !== null) {
+            return $this->serverVersion;
+        }
+        $rows = $this->runQuery('SELECT VERSION() AS v')->rows;
+        $version = (string) ($rows[0]['v'] ?? '');
+        if ($version !== '') {
+            $this->serverVersion = $version;
+        }
+        return $version;
     }
 
     private function currentTxConnection(): ?MysqlConnection
