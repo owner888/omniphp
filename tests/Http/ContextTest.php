@@ -7,8 +7,6 @@ namespace OmniPHP\Tests\Http;
 use OmniPHP\Http\Context;
 use OmniPHP\Http\Router;
 use PHPUnit\Framework\TestCase;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
 
 class CustomGameContext extends Context
 {
@@ -54,9 +52,9 @@ final class ContextTest extends TestCase
             return ['player' => $ctx->customPlayerId()];
         });
 
-        $mockConn = (new \ReflectionClass(TcpConnection::class))->newInstanceWithoutConstructor();
-        $req = new Request("GET /game/profile HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        $res = Router::dispatch($mockConn, $req);
+        $writer = Context::createMemoryWriter();
+        $req = Context::createRequest('GET', '/game/profile');
+        $res = Router::dispatch($writer, $req);
 
         $this->assertSame(['player' => 777], $res);
         $this->assertInstanceOf(CustomGameContext::class, $invokedContext);

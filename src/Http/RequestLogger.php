@@ -10,8 +10,6 @@ namespace OmniPHP\Http;
 
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
 
 class RequestLogger
 {
@@ -33,27 +31,22 @@ class RequestLogger
      * @param Request $request HTTP 请求对象
      * @return float 开始时间（微秒）
      */
-    public static function start(Request|ServerRequest $request): float
+    public static function start(ServerRequest $request): float
     {
         return microtime(true);
     }
     
     /**
      * 记录请求结束并输出日志
-     * 
-     * @param Request|ServerRequest $request HTTP 请求对象
-     * @param int $statusCode HTTP 状态码
-     * @param float $startTime 开始时间
-     * @param TcpConnection|ResponseWriter|null $connection 连接对象（用于获取客户端 IP）
      */
-    public static function end(Request|ServerRequest $request, int $statusCode, float $startTime, TcpConnection|ResponseWriter|null $connection = null): void
+    public static function end(ServerRequest $request, int $statusCode, float $startTime, ?ResponseWriter $writer = null): void
     {
         $endTime = microtime(true);
         $duration = ($endTime - $startTime) * 1000; // 转换为毫秒
         
-        $method = $request instanceof ServerRequest ? $request->method : $request->method();
-        $path = $request instanceof ServerRequest ? $request->path : $request->path();
-        $clientIp = self::getClientIp($request, $connection);
+        $method = $request->method;
+        $path = $request->path;
+        $clientIp = self::getClientIp($request);
         $countryCode = self::getCountryCode($request);
         $timestamp = date('Y/m/d - H:i:s');
         
@@ -100,7 +93,7 @@ class RequestLogger
     /**
      * 获取客户端 IP
      */
-    private static function getClientIp(Request|ServerRequest $request, TcpConnection|ResponseWriter|null $connection): string
+    private static function getClientIp(ServerRequest $request): string
     {
         // 尝试从 X-Forwarded-For 头获取真实 IP
         $forwardedFor = $request->header('X-Forwarded-For');
@@ -115,7 +108,7 @@ class RequestLogger
             return $realIp;
         }
 
-        if ($request instanceof ServerRequest && $request->remoteAddress !== '') {
+        if ($request->remoteAddress !== '') {
             $addr = $request->remoteAddress;
             if (str_starts_with($addr, '[')) {
                 $end = strpos($addr, ']');
@@ -125,18 +118,13 @@ class RequestLogger
             return $colon !== false ? substr($addr, 0, $colon) : $addr;
         }
         
-        // 从连接对象获取
-        if ($connection instanceof TcpConnection) {
-            return $connection->getRemoteIp();
-        }
-        
         return 'unknown';
     }
     
     /**
      * 获取客户端国家码（从 nginx X-Real-Country-Short 头获取）
      */
-    private static function getCountryCode(Request|ServerRequest $request): string
+    private static function getCountryCode(ServerRequest $request): string
     {
         return $request->header('X-Real-Country-Short') ?? '';
     }

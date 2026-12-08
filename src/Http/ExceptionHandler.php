@@ -26,7 +26,7 @@ class ExceptionHandler
      * 的 Response 分支统一发送，access log 才能记到真实状态码（否则异常请求会被
      * null 分支记成 200，排错误导）。
      */
-    public function handle(Throwable $e, Context $ctx): \Workerman\Protocols\Http\Response
+    public function handle(Throwable $e, Context $ctx): Response
     {
         // 使用 ErrorHandler 记录错误日志（包含结构化信息）
         $operationName = $this->getOperationName($ctx);
@@ -66,7 +66,7 @@ class ExceptionHandler
     /**
      * 处理 HTTP 异常
      */
-    private function handleHttpException(HttpException $e, Context $ctx): \Workerman\Protocols\Http\Response
+    private function handleHttpException(HttpException $e, Context $ctx): Response
     {
         $data = [
             'error' => $e->getMessage(),
@@ -82,7 +82,7 @@ class ExceptionHandler
             $data['trace'] = $this->getTrace($e);
         }
 
-        return new \Workerman\Protocols\Http\Response(
+        return new Response(
             $e->getStatusCode(),
             array_merge([
                 'Content-Type' => 'application/json; charset=utf-8',
@@ -94,7 +94,7 @@ class ExceptionHandler
     /**
      * 处理通用异常
      */
-    private function handleGenericException(Throwable $e, Context $ctx): \Workerman\Protocols\Http\Response
+    private function handleGenericException(Throwable $e, Context $ctx): Response
     {
         // 记录错误日志
         error_log(sprintf(
@@ -119,7 +119,7 @@ class ExceptionHandler
             $data['trace'] = $this->getTrace($e);
         }
         
-        return new \Workerman\Protocols\Http\Response(
+        return new Response(
             500,
             ['Content-Type' => 'application/json; charset=utf-8'],
             json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)

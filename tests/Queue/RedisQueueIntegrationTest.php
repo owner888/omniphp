@@ -6,15 +6,14 @@ namespace OmniPHP\Tests\Queue;
 
 use OmniPHP\Cache\Redis;
 use OmniPHP\Config;
-use OmniPHP\Http\ClientLoop;
 use OmniPHP\Queue\Consumer;
 use OmniPHP\Queue\HandlerInterface;
 use OmniPHP\Queue\RedisQueue;
+use Owner888\Async\AbortController;
+use Owner888\Async\Async;
+use Owner888\Async\Loop;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
-use Workerman\Events\Fiber;
-use Workerman\Timer;
-use Workerman\Worker;
 
 final class RedisQueueIntegrationTest extends TestCase
 {
@@ -27,10 +26,7 @@ final class RedisQueueIntegrationTest extends TestCase
         }
         $port = (int) (getenv('OMNIPHP_REDIS_TEST_PORT') ?: 6379);
 
-        $loop = new Fiber();
-        Worker::$globalEvent = $loop;
-        Timer::init($loop);
-        ClientLoop::install();
+        Loop::reset();
 
         $tag = 'omniphp_it_' . getmypid() . '_' . bin2hex(random_bytes(3));
         Config::set('cache.redis', ['host' => $host, 'port' => $port, 'database' => 0, 'timeout' => 3.0]);
@@ -65,54 +61,43 @@ final class RedisQueueIntegrationTest extends TestCase
         $stoppedAt = 0.0;
         $consumer = null;
 
-        $loop->delay(0.0, function () use ($loop, &$consumer, &$heartbeats, &$startedAt, &$stoppedAt, $handler): void {
-            Redis::init();
-            self::assertTrue(Redis::isConnected());
+        try {
+            Async::run(static function () use (&$consumer, &$heartbeats, &$startedAt, &$stoppedAt, $handler): void {
+                Redis::init();
+                self::assertTrue(Redis::isConnected());
 
-            $consumer = new Consumer('default');
-            $consumer->consume();
+                $abort = new AbortController();
+                $consumer = new Consumer('default');
+                $consumerFuture = Async::spawn(static fn () => $consumer->run($abort->signal));
 
-            // Heartbeat timer must keep firing while Consumer is suspended in XREADGROUP BLOCK
-            $hbId = Timer::repeat(0.02, static function () use (&$heartbeats): void {
-                $heartbeats++;
-            });
+                $hbId = Loop::scheduler()->repeat(0.02, static function () use (&$heartbeats): void {
+                    $heartbeats++;
+                });
 
-            // Push a job 60ms later — Consumer should wake up immediately (well before 2000ms block)
-            Timer::delay(0.06, static function () use (&$startedAt): void {
-                $startedAt = microtime(true);
-                (new RedisQueue('default'))->push('echo', ['msg' => 'hello-async-redis']);
-            });
+                try {
+                    Async::delay(0.06);
+                    $startedAt = microtime(true);
+                    (new RedisQueue('default'))->push('echo', ['msg' => 'hello-async-redis']);
 
-            // Safety watchdog
-            $watchdogId = Timer::delay(3.0, static function () use ($loop, $consumer): void {
-                $consumer?->stop();
-                $loop->stop();
-            });
-
-            // Wait until job is processed, then stop consumer (must cancel BLOCK immediately)
-            $pollDone = null;
-            $pollDone = Timer::repeat(0.01, static function () use (&$pollDone, $hbId, $watchdogId, $consumer, &$stoppedAt, $handler): void {
-                if (count($handler::$received) >= 1) {
-                    Timer::del($pollDone);
-                    Timer::del($hbId);
-                    Timer::del($watchdogId);
+                    $deadline = microtime(true) + 3.0;
+                    while (count($handler::$received) < 1 && microtime(true) < $deadline) {
+                        Async::delay(0.01);
+                    }
                     $stoppedAt = microtime(true);
-                    $consumer->stop();
+                    $abort->abort('test done');
+                    $consumerFuture->await();
+                } finally {
+                    Loop::scheduler()->cancel($hbId);
                 }
             });
-        });
 
-        try {
-            $loop->run();
-            Worker::$globalEvent = null;
             $stats = $consumer?->getStats();
             self::assertSame([['msg' => 'hello-async-redis']], $handler::$received);
             self::assertSame(1, $stats['processed']);
             self::assertSame(0, $stats['failed']);
-            self::assertGreaterThanOrEqual(2, $heartbeats, 'Revolt timers must fire while XREADGROUP BLOCK waits');
+            self::assertGreaterThanOrEqual(2, $heartbeats, 'Timers must fire while XREADGROUP BLOCK waits');
             self::assertLessThan(0.5, $stoppedAt - $startedAt, 'XREADGROUP BLOCK must wake immediately when a job arrives');
         } finally {
-            Worker::$globalEvent = null;
             Redis::del("stream:{$tag}", "stream:dlq:{$tag}", "stream:delayed:{$tag}");
             Redis::close();
         }

@@ -8,7 +8,6 @@ use OmniPHP\Logger;
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
 use Throwable;
-use Workerman\Protocols\Http\Response;
 
 /**
  * 基于 `owner888/php-server` 的原生 Fiber HTTP 内核（零临时适配层、零请求体二次拷贝）。
@@ -41,7 +40,7 @@ final class FiberKernel
             }
 
             if ($result instanceof Response) {
-                self::writeWorkermanResponse($writer, $result);
+                self::writeResponse($writer, $result);
                 RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
                 return;
             }
@@ -71,9 +70,9 @@ final class FiberKernel
     }
 
     /**
-     * 兼容直接返回 `Workerman\Protocols\Http\Response` 的存量 Handler（如 ExceptionHandler / 静态响应）。
+     * 将 `OmniPHP\Http\Response` 值对象写入原生 `ResponseWriter`。
      */
-    private static function writeWorkermanResponse(ResponseWriter $writer, Response $response): void
+    private static function writeResponse(ResponseWriter $writer, Response $response): void
     {
         $headers = [];
         foreach ($response->getHeaders() as $name => $value) {

@@ -13,7 +13,6 @@ use Owner888\Async\AbortSignal;
 use Owner888\Async\Async;
 use Owner888\Async\Deferred;
 use Owner888\Async\Loop;
-use Workerman\Worker;
 
 /**
  * 消费者类 - 用于处理队列中的任务
@@ -296,11 +295,8 @@ class Consumer
 
         if ($memory > $maxMemory) {
             echo "[WARNING] Memory usage: " . round($memory / 1024 / 1024, 2) . "MB, restarting...\n";
+            // 当前消费者运行在独立 Worker 进程，stop() 后 run() 正常返回并退出，由 Master 自动拉起新进程。
             $this->stop();
-            // 当前消费者运行在独立 Worker：Workerman 模式调用 stopAll()，Fiber 模式下 run() 退出后由 Master 自动拉起新进程。
-            if (class_exists(Worker::class, false) && Worker::$globalEvent !== null) {
-                Worker::stopAll();
-            }
         }
     }
 

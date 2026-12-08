@@ -13,8 +13,6 @@ namespace OmniPHP\Http;
 
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
 
 class Router
 {
@@ -27,7 +25,7 @@ class Router
     private static ?ExceptionHandler $exceptionHandler = null;
     /** @var class-string<Context>|null 自定义 Context 类名 */
     private static ?string $contextClass = null;
-    /** @var (callable(TcpConnection|ResponseWriter, Request|ServerRequest, array): Context)|null 自定义 Context 工厂 */
+    /** @var (callable(ResponseWriter, ServerRequest, array): Context)|null 自定义 Context 工厂 */
     private static mixed $contextFactory = null;
     
     /**
@@ -109,7 +107,7 @@ class Router
     /**
      * 设置自定义 HTTP Context 构造工厂闭包
      *
-     * @param callable(TcpConnection|ResponseWriter, Request|ServerRequest, array): Context $factory
+     * @param callable(ResponseWriter, ServerRequest, array): Context $factory
      */
     public static function setContextFactory(callable $factory): void
     {
@@ -122,17 +120,17 @@ class Router
      * @param array<string, mixed> $params
      */
     public static function createContext(
-        TcpConnection|ResponseWriter $connection,
-        Request|ServerRequest $request,
+        ResponseWriter $writer,
+        ServerRequest $request,
         array $params = []
     ): Context {
         if (self::$contextFactory !== null) {
-            return (self::$contextFactory)($connection, $request, $params);
+            return (self::$contextFactory)($writer, $request, $params);
         }
         if (self::$contextClass !== null) {
-            return new self::$contextClass($connection, $request, $params);
+            return new self::$contextClass($writer, $request, $params);
         }
-        return new Context($connection, $request, $params);
+        return new Context($writer, $request, $params);
     }
 
     /**
@@ -255,10 +253,10 @@ class Router
      * 
      * @return mixed 处理结果，null 表示需要流式处理（已发送响应）
      */
-    public static function dispatch(TcpConnection|ResponseWriter $connection, Request|ServerRequest $request): mixed
+    public static function dispatch(ResponseWriter $writer, ServerRequest $request): mixed
     {
-        $method = $request instanceof ServerRequest ? $request->method : $request->method();
-        $rawPath = $request instanceof ServerRequest ? $request->path : $request->path();
+        $method = $request->method;
+        $rawPath = $request->path;
         $path = preg_replace('#/+#', '/', $rawPath);
         
         // 安全检查：防止路径遍历攻击
@@ -269,14 +267,14 @@ class Router
         // 1. 静态单文件快速匹配
         if (isset(self::$staticFiles[$path])) {
             $f = self::$staticFiles[$path];
-            if (StaticServer::serveFile($connection, $request, $f['filepath'], $f['options'])) {
+            if (StaticServer::serveFile($writer, $request, $f['filepath'], $f['options'])) {
                 return null;
             }
         }
 
         // 2. 静态目录匹配 (如 /static)
         foreach (self::$staticRoutes as $st) {
-            if (StaticServer::serve($connection, $request, $st['prefix'], $st['dir'], $st['options'])) {
+            if (StaticServer::serve($writer, $request, $st['prefix'], $st['dir'], $st['options'])) {
                 return null;
             }
         }
@@ -309,7 +307,7 @@ class Router
                 }
                 
                 // 创建 Context (支持自定义子类与工厂扩展)
-                $ctx = self::createContext($connection, $request, $params);
+                $ctx = self::createContext($writer, $request, $params);
                 
                 // 合并全局中间件和路由中间件
                 $middlewares = array_merge(self::$middlewares, $route['middlewares'] ?? []);

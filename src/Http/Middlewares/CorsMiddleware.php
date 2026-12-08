@@ -9,7 +9,6 @@ namespace OmniPHP\Http\Middlewares;
 
 use OmniPHP\Http\Middleware;
 use OmniPHP\Http\Context;
-use Workerman\Protocols\Http\Response;
 
 class CorsMiddleware implements Middleware
 {

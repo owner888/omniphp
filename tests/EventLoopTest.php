@@ -7,35 +7,30 @@ namespace OmniPHP\Tests;
 use Composer\InstalledVersions;
 use OmniPHP\Application;
 use OmniPHP\Http\ClientLoop;
+use Owner888\Async\Async;
 use Owner888\Async\Loop;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
-use Revolt\EventLoop\Driver;
-use Revolt\EventLoop\Driver\IoPollDriver;
-use Workerman\Events\Fiber;
-use Workerman\Worker;
 
 final class EventLoopTest extends TestCase
 {
     #[RunInSeparateProcess]
-    public function testApplicationAlwaysSelectsFiber(): void
+    public function testClientLoopRunsInsideAndOutsideFiber(): void
     {
-        $previous = Worker::$eventLoopClass;
-        $pidFile = Worker::$pidFile;
-        $logFile = Worker::$logFile;
-        $stdoutFile = Worker::$stdoutFile;
-        try {
-            Worker::$eventLoopClass = \Workerman\Events\Select::class;
-            Application::workerman('test');
-            self::assertSame(Fiber::class, Worker::$eventLoopClass);
-            self::assertInstanceOf(ClientLoop::class, Loop::scheduler());
-            self::assertSame(1, new \ReflectionMethod(Application::class, 'workerman')->getNumberOfParameters());
-        } finally {
-            Worker::$eventLoopClass = $previous;
-            Worker::$pidFile = $pidFile;
-            Worker::$logFile = $logFile;
-            Worker::$stdoutFile = $stdoutFile;
-        }
+        Loop::reset();
+        $outside = ClientLoop::run(static function (): string {
+            Async::delay(0.005);
+            return 'outside-ok';
+        });
+        self::assertSame('outside-ok', $outside);
+
+        $inside = Async::run(static function (): string {
+            return ClientLoop::run(static function (): string {
+                Async::delay(0.005);
+                return 'inside-ok';
+            });
+        });
+        self::assertSame('inside-ok', $inside);
     }
 
     public function testLoopComesFromStandaloneAsyncPackage(): void
@@ -46,18 +41,11 @@ final class EventLoopTest extends TestCase
         self::assertSame(realpath($package . '/src/Loop.php'), realpath($source));
     }
 
-    public function testFiberEventLoopHasItsRequiredDriver(): void
+    public function testFiberServerConfigUsesRuntimePaths(): void
     {
-        $driver = new Fiber()->driver();
-        self::assertInstanceOf(Driver::class, $driver);
-
-        if (class_exists(\Io\Poll\Context::class)
-            && !extension_loaded('uv')
-            && !extension_loaded('ev')
-            && !extension_loaded('event')
-            && !getenv('REVOLT_DRIVER')
-            && !getenv('REVOLT_DRIVER_DEBUG_TRACE')) {
-            self::assertInstanceOf(IoPollDriver::class, $driver);
-        }
+        $cfg = Application::fiberServerConfig('test-svc', workers: 3);
+        self::assertSame(3, $cfg->workers);
+        self::assertStringEndsWith('/test-svc.pid', (string) $cfg->pidFile);
+        self::assertStringEndsWith('/logs/test-svc.log', (string) $cfg->logFile);
     }
 }

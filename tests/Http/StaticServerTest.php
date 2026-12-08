@@ -4,11 +4,9 @@ declare(strict_types=1);
 
 namespace OmniPHP\Tests\Http;
 
+use OmniPHP\Http\Context;
 use OmniPHP\Http\Router;
 use PHPUnit\Framework\TestCase;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
-use Workerman\Protocols\Http\Response as WorkermanResponse;
 
 final class StaticServerTest extends TestCase
 {
@@ -25,10 +23,17 @@ final class StaticServerTest extends TestCase
 
     protected function tearDown(): void
     {
-        @unlink($this->tempDir . '/assets/app.js');
-        @unlink($this->tempDir . '/index.html');
-        @rmdir($this->tempDir . '/assets');
-        @rmdir($this->tempDir);
+        foreach ([$this->tempDir . '/assets/app.js', $this->tempDir . '/index.html'] as $f) {
+            if (is_file($f)) {
+                unlink($f);
+            }
+        }
+        if (is_dir($this->tempDir . '/assets')) {
+            rmdir($this->tempDir . '/assets');
+        }
+        if (is_dir($this->tempDir)) {
+            rmdir($this->tempDir);
+        }
         Router::clear();
     }
 
@@ -36,42 +41,28 @@ final class StaticServerTest extends TestCase
     {
         Router::static('/assets', $this->tempDir . '/assets');
 
-        $sentResponse = null;
-        $mockConn = $this->createMock(TcpConnection::class);
-        $mockConn->expects($this->once())
-            ->method('send')
-            ->willReturnCallback(function (WorkermanResponse $res) use (&$sentResponse) {
-                $sentResponse = $res;
-                return true;
-            });
+        $writer = Context::createMemoryWriter($sink);
+        $req = Context::createRequest('GET', '/assets/app.js');
+        Router::dispatch($writer, $req);
 
-        $req = new Request("GET /assets/app.js HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        Router::dispatch($mockConn, $req);
-
-        $this->assertNotNull($sentResponse);
-        $this->assertSame(200, $sentResponse->getStatusCode());
-        $this->assertStringContainsString('application/javascript', $sentResponse->getHeader('Content-Type'));
-        $this->assertSame('console.log("omniphp");', (string)$sentResponse->rawBody());
+        rewind($sink);
+        $raw = (string) stream_get_contents($sink);
+        $this->assertStringStartsWith("HTTP/1.1 200 OK\r\n", $raw);
+        $this->assertStringContainsString('application/javascript', $raw);
+        $this->assertStringEndsWith('console.log("omniphp");', $raw);
     }
 
     public function testStaticFileServing(): void
     {
         Router::staticFile('/', $this->tempDir . '/index.html');
 
-        $sentResponse = null;
-        $mockConn = $this->createMock(TcpConnection::class);
-        $mockConn->expects($this->once())
-            ->method('send')
-            ->willReturnCallback(function (WorkermanResponse $res) use (&$sentResponse) {
-                $sentResponse = $res;
-                return true;
-            });
+        $writer = Context::createMemoryWriter($sink);
+        $req = Context::createRequest('GET', '/');
+        Router::dispatch($writer, $req);
 
-        $req = new Request("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
-        Router::dispatch($mockConn, $req);
-
-        $this->assertNotNull($sentResponse);
-        $this->assertSame(200, $sentResponse->getStatusCode());
-        $this->assertStringContainsString('<h1>Hello OmniPHP SPA</h1>', (string)$sentResponse->rawBody());
+        rewind($sink);
+        $raw = (string) stream_get_contents($sink);
+        $this->assertStringStartsWith("HTTP/1.1 200 OK\r\n", $raw);
+        $this->assertStringContainsString('<h1>Hello OmniPHP SPA</h1>', $raw);
     }
 }

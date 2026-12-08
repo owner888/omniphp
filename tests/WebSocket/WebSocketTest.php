@@ -7,14 +7,28 @@ namespace OmniPHP\Tests\WebSocket;
 use OmniPHP\WebSocket\Broadcaster;
 use OmniPHP\WebSocket\Context;
 use OmniPHP\WebSocket\Gateway;
+use Owner888\Async\Async;
+use Owner888\Async\Loop;
+use Owner888\Http\WebSocket as WsClient;
+use Owner888\Server\Http\HttpServer;
+use Owner888\Server\Http\Request as ServerRequest;
+use Owner888\Server\Http\ResponseWriter;
+use Owner888\Server\ServerConfig;
 use PHPUnit\Framework\TestCase;
-use Workerman\Connection\TcpConnection;
 
 final class WebSocketTest extends TestCase
 {
     protected function setUp(): void
     {
+        Loop::reset();
         Broadcaster::reset();
+    }
+
+    protected function tearDown(): void
+    {
+        Gateway::stopSweeper();
+        Broadcaster::reset();
+        Loop::reset();
     }
 
     public function testContextMockAndAttributes(): void
@@ -44,55 +58,60 @@ final class WebSocketTest extends TestCase
         $this->assertStringContainsString('权限不足', $ctx->sentMessages[1]);
     }
 
-    public function testBroadcasterAndSendToUid(): void
+    public function testGatewayBroadcasterUnicastAndSweepOverNativeFiber(): void
     {
-        $mockConn1 = $this->createMock(TcpConnection::class);
-        $mockConn1->id = 1;
-        $mockConn1->expects($this->exactly(2))->method('send');
+        Async::run(static function (): void {
+            $server = new HttpServer(
+                static function (ServerRequest $req, ResponseWriter $res): void {
+                    $ws = $res->upgrade($req);
+                    Gateway::handle($ws, static function (Context $ctx): void {
+                        if ($ctx->action() === 'auth') {
+                            $ctx->bindUid((int) $ctx->input('uid'));
+                            $ctx->emit('auth_ok', ['uid' => $ctx->uid()]);
+                        }
+                    });
+                },
+                new ServerConfig(host: '127.0.0.1', port: 0, drainTimeout: 2.0),
+            );
+            $server->listen();
+            $port = $server->port();
+            $serveFuture = Async::spawn(static fn () => $server->serve());
 
-        $mockConn2 = $this->createMock(TcpConnection::class);
-        $mockConn2->id = 2;
-        $mockConn2->expects($this->once())->method('send');
+            try {
+                $c1 = WsClient::connect("ws://127.0.0.1:{$port}/ws", [], timeout: 3.0);
+                $c2 = WsClient::connect("ws://127.0.0.1:{$port}/ws", [], timeout: 3.0);
+                try {
+                    $c1->send(json_encode(['action' => 'auth', 'uid' => 1001]));
+                    $c2->send(json_encode(['action' => 'auth', 'uid' => 1002]));
+                    self::assertSame('auth_ok', json_decode((string) $c1->receive(timeout: 3.0), true)['type'] ?? null);
+                    self::assertSame('auth_ok', json_decode((string) $c2->receive(timeout: 3.0), true)['type'] ?? null);
+                    self::assertSame(2, Broadcaster::count());
 
-        Broadcaster::register($mockConn1, 1001);
-        Broadcaster::register($mockConn2, 1002);
+                    // Broadcast to both
+                    self::assertSame(2, Broadcaster::broadcast('system_alert', ['text' => 'hi']));
+                    self::assertSame('system_alert', json_decode((string) $c1->receive(timeout: 3.0), true)['type'] ?? null);
+                    self::assertSame('system_alert', json_decode((string) $c2->receive(timeout: 3.0), true)['type'] ?? null);
 
-        $this->assertSame(2, Broadcaster::count());
+                    // Unicast to 1001
+                    self::assertTrue(Broadcaster::sendToUid(1001, 'personal_msg', ['text' => 'dm']));
+                    self::assertSame('personal_msg', json_decode((string) $c1->receive(timeout: 3.0), true)['type'] ?? null);
 
-        // 全服广播: 两个连接均收到
-        $sent = Broadcaster::broadcast('system_alert', ['text' => '全服维护通知']);
-        $this->assertSame(2, $sent);
-
-        // 单播 UID 1001: 仅 mockConn1 收到
-        $ok = Broadcaster::sendToUid(1001, 'personal_msg', ['text' => '私聊消息']);
-        $this->assertTrue($ok);
-
-        // 注销连接 2
-        Broadcaster::unregister($mockConn2);
-        $this->assertSame(1, Broadcaster::count());
-    }
-
-    public function testBroadcasterSweepZombieConnections(): void
-    {
-        $zombie = $this->createMock(TcpConnection::class);
-        $zombie->id = 999;
-        $zombie->expects($this->once())->method('close');
-
-        Broadcaster::register($zombie, 9999);
-        $zombie->lastActiveTime = time() - 120; // 模拟 2 分钟无心跳
-
-        $swept = Broadcaster::sweep(60);
-        $this->assertSame(1, $swept);
-        $this->assertSame(0, Broadcaster::count());
-    }
-
-    public function testGatewayProtocolPing(): void
-    {
-        $mock = $this->createMock(TcpConnection::class);
-        $mock->id = 100;
-        $mock->expects($this->once())->method('send')->with('ping_data_123');
-
-        Gateway::handleProtocolPing($mock, 'ping_data_123');
-        $this->assertGreaterThan(0, $mock->lastActiveTime);
+                    // Mark connection 2 stale and sweep
+                    foreach (Broadcaster::allConnections() as $conn) {
+                        if (Broadcaster::uidOf($conn) === 1002) {
+                            Broadcaster::touch($conn, time() - 120);
+                        }
+                    }
+                    self::assertSame(1, Broadcaster::sweep(60));
+                    self::assertSame(1, Broadcaster::count());
+                } finally {
+                    $c1->close();
+                    $c2->close();
+                }
+            } finally {
+                $server->stop();
+                $serveFuture->await();
+            }
+        });
     }
 }

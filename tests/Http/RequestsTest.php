@@ -6,139 +6,112 @@ namespace OmniPHP\Tests\Http;
 
 use OmniPHP\Http\ClientLoop;
 use OmniPHP\Requests;
-use Owner888\Async\AsyncError;
+use Owner888\Async\Async;
 use Owner888\Async\Loop;
+use Owner888\Server\Http\HttpServer;
+use Owner888\Server\Http\Request as ServerRequest;
+use Owner888\Server\Http\ResponseWriter;
+use Owner888\Server\ServerConfig;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
-use Workerman\Events\Fiber;
-use Workerman\Worker;
 
 final class RequestsTest extends TestCase
 {
     #[RunInSeparateProcess]
-    public function testRequestsYieldToWorkermanAndPreserveResponseApi(): void
+    public function testRequestsRunConcurrentlyOverFiberAndPreserveResponseApi(): void
     {
-        $loop = new Fiber();
-        Worker::$globalEvent = $loop;
-        $server = stream_socket_server('tcp://127.0.0.1:0');
-        self::assertIsResource($server);
-        stream_set_blocking($server, false);
-        $address = stream_socket_get_name($server, false);
+        Loop::reset();
         $requests = [];
-        $replies = [];
         $inFlight = 0;
         $peak = 0;
-        $loop->onReadable($server, function ($listener) use ($loop, &$requests, &$inFlight, &$peak): void {
-            $connection = stream_socket_accept($listener, 0);
-            if ($connection === false) {
-                return;
-            }
-            stream_set_blocking($connection, false);
-            $buffer = '';
-            $loop->onReadable($connection, function ($stream) use ($loop, &$buffer, &$requests, &$inFlight, &$peak): void {
-                $buffer .= fread($stream, 8192);
-                if (!str_contains($buffer, "\r\n\r\n")) {
-                    return;
-                }
-                [$head, $body] = explode("\r\n\r\n", $buffer, 2);
-                preg_match('/^content-length:\s*(\d+)/mi', $head, $length);
-                if (strlen($body) < (int)($length[1] ?? 0)) {
-                    return;
-                }
-                $loop->offReadable($stream);
-                $requests[] = $buffer;
-                $peak = max($peak, ++$inFlight);
-                $loop->delay(0.03, function () use ($stream, &$inFlight): void {
-                    $payload = '{"ok":true}';
-                    fwrite($stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " . strlen($payload) . "\r\nConnection: close\r\n\r\n" . $payload);
-                    fclose($stream);
-                    $inFlight--;
-                });
-            });
-        });
-        $finished = 0;
-        $done = function () use (&$finished, $loop, $server): void {
-            if (++$finished === 2) {
-                $loop->offReadable($server);
-            }
-        };
-        $loop->delay(0, function () use ($address, &$replies, $done): void {
-            $replies[] = Requests::post('http://' . $address . '/submit', ['json' => ['message' => 'hello'], 'timeout' => 2]);
-            $done();
-        });
-        $loop->delay(0, function () use ($address, &$replies, $done): void {
-            $replies[] = Requests::get('http://' . $address . '/get', ['params' => ['q' => 'hello world'], 'timeout' => 2]);
-            $done();
-        });
         $heartbeat = false;
-        $loop->delay(0.01, function () use (&$heartbeat, &$finished): void {
-            $heartbeat = $finished === 0;
-        });
-        $loop->run();
-        fclose($server);
-        Worker::$globalEvent = null;
+        $replies = [];
 
-        self::assertTrue($heartbeat, 'Revolt timers must run while HTTP requests wait');
+        Async::run(static function () use (&$requests, &$inFlight, &$peak, &$heartbeat, &$replies): void {
+            $server = new HttpServer(
+                static function (ServerRequest $req, ResponseWriter $res) use (&$requests, &$inFlight, &$peak): void {
+                    $requests[] = $req->method . ' ' . $req->target . ' ' . $req->body->all();
+                    $peak = max($peak, ++$inFlight);
+                    Async::delay(0.03);
+                    $res->json(['ok' => true]);
+                    $inFlight--;
+                },
+                new ServerConfig(host: '127.0.0.1', port: 0, drainTimeout: 2.0),
+            );
+            $server->listen();
+            $base = 'http://127.0.0.1:' . $server->port();
+            $serveFuture = Async::spawn(static fn () => $server->serve());
+
+            try {
+                $finished = 0;
+                $f1 = Async::spawn(static function () use ($base, &$replies, &$finished): void {
+                    $replies[] = Requests::post($base . '/submit', ['json' => ['message' => 'hello'], 'timeout' => 2]);
+                    $finished++;
+                });
+                $f2 = Async::spawn(static function () use ($base, &$replies, &$finished): void {
+                    $replies[] = Requests::get($base . '/get', ['params' => ['q' => 'hello world'], 'timeout' => 2]);
+                    $finished++;
+                });
+                Loop::scheduler()->delay(0.01, static function () use (&$heartbeat, &$finished): void {
+                    $heartbeat = $finished === 0;
+                });
+
+                $f1->await();
+                $f2->await();
+            } finally {
+                $server->stop();
+                $serveFuture->await();
+            }
+        });
+
+        self::assertTrue($heartbeat, 'Loop timers must run while HTTP requests wait');
         self::assertSame(2, $peak, 'Both requests should be in flight concurrently');
         self::assertCount(2, $replies);
         foreach ($replies as $reply) {
             self::assertTrue($reply->ok(), $reply->error ?? 'Unexpected status');
             self::assertSame(['ok' => true], $reply->json());
-            self::assertSame('application/json', $reply->getContentType());
+            self::assertStringContainsString('application/json', (string) $reply->getContentType());
         }
-        self::assertStringContainsString('POST /submit', implode("\n", $requests));
-        self::assertStringContainsString('{"message":"hello"}', implode("\n", $requests));
+        self::assertStringContainsString('POST /submit {"message":"hello"}', implode("\n", $requests));
         self::assertStringContainsString('GET /get?q=hello+world', implode("\n", $requests));
-        self::assertInstanceOf(ClientLoop::class, Loop::scheduler());
-        $this->expectException(AsyncError::class);
-        Loop::get();
     }
 
     #[RunInSeparateProcess]
     public function testRedirectLimitsAndTotalTimeout(): void
     {
-        $loop = new Fiber();
-        Worker::$globalEvent = $loop;
-        $server = stream_socket_server('tcp://127.0.0.1:0');
-        self::assertIsResource($server);
-        stream_set_blocking($server, false);
-        $address = stream_socket_get_name($server, false);
-        $loop->onReadable($server, function ($listener) use ($loop): void {
-            $connection = stream_socket_accept($listener, 0);
-            if ($connection === false) {
-                return;
-            }
-            stream_set_blocking($connection, false);
-            $buffer = '';
-            $loop->onReadable($connection, function ($stream) use ($loop, &$buffer): void {
-                $buffer .= fread($stream, 8192);
-                if (!str_contains($buffer, "\r\n\r\n")) {
-                    return;
-                }
-                $loop->offReadable($stream);
-                if (str_starts_with($buffer, 'GET /slow ')) {
-                    $loop->delay(0.15, static fn () => fclose($stream));
-                    return;
-                }
-                $reply = str_starts_with($buffer, 'GET /redirect ')
-                    ? "HTTP/1.1 302 Found\r\nLocation: /final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    : "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-                fwrite($stream, $reply);
-                fclose($stream);
-            });
-        });
+        Loop::reset();
         $replies = [];
-        $loop->delay(0, function () use ($address, $loop, $server, &$replies): void {
-            $base = 'http://' . $address;
-            $replies[] = Requests::get($base . '/redirect', ['max_redirects' => 1]);
-            $replies[] = Requests::get($base . '/redirect', ['follow_redirects' => false]);
-            $replies[] = Requests::get($base . '/redirect', ['max_redirects' => 0]);
-            $replies[] = Requests::get($base . '/slow', ['timeout' => 0.03]);
-            $loop->offReadable($server);
+
+        Async::run(static function () use (&$replies): void {
+            $server = new HttpServer(
+                static function (ServerRequest $req, ResponseWriter $res): void {
+                    if ($req->path === '/slow') {
+                        Async::delay(0.15);
+                        $res->text('late');
+                        return;
+                    }
+                    if ($req->path === '/redirect') {
+                        $res->send('', 302, ['Location' => '/final']);
+                        return;
+                    }
+                    $res->text('ok');
+                },
+                new ServerConfig(host: '127.0.0.1', port: 0, drainTimeout: 2.0),
+            );
+            $server->listen();
+            $base = 'http://127.0.0.1:' . $server->port();
+            $serveFuture = Async::spawn(static fn () => $server->serve());
+
+            try {
+                $replies[] = Requests::get($base . '/redirect', ['max_redirects' => 1]);
+                $replies[] = Requests::get($base . '/redirect', ['follow_redirects' => false]);
+                $replies[] = Requests::get($base . '/redirect', ['max_redirects' => 0]);
+                $replies[] = Requests::get($base . '/slow', ['timeout' => 0.03]);
+            } finally {
+                $server->stop();
+                $serveFuture->await();
+            }
         });
-        $loop->run();
-        fclose($server);
-        Worker::$globalEvent = null;
 
         self::assertSame(200, $replies[0]->statusCode);
         self::assertSame('ok', $replies[0]->text());
@@ -149,18 +122,15 @@ final class RequestsTest extends TestCase
     }
 
     #[RunInSeparateProcess]
-    public function testMasterProcessCanRunClientLoopBeforeWorkerStart(): void
+    public function testClientLoopCanRunOutsideFiber(): void
     {
-        ClientLoop::install();
-        Worker::$globalEvent = null;
-
+        Loop::reset();
         $result = ClientLoop::run(static function (): string {
-            \Owner888\Async\Async::delay(0.005);
+            Async::delay(0.005);
             return 'master-ok';
         });
 
         self::assertSame('master-ok', $result);
-        self::assertInstanceOf(ClientLoop::class, Loop::scheduler());
     }
 
     public function testResponseJsonDetectionIsCaseInsensitive(): void

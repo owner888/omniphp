@@ -29,17 +29,15 @@ class LogRotator
 {
     /**
      * 长进程持 fd 的日志清单（基础名，不含路径）
-     * 这些文件 Workerman / MadelineProto 直接写，需要 copy+truncate 切割
+     * 这些文件由 php-server / MadelineProto 直接写，需要 copy+truncate 切割
      */
     private const LONG_LIVED_LOGS = [
-        'workerman.log',          // server.php 的 Workerman master log
-        'worker.log',             // worker.php 的 Workerman master log
+        'server.log',             // server.php 的 php-server master log
+        'worker.log',             // worker.php 的 php-server master log
         'stdout.log',             // server.php daemon 模式 stdout/stderr 重定向
         'worker_stdout.log',      // worker.php daemon 模式同上
-        'madelineproto.log',      // MadelineProto 自己写
+        'madelineproto.log',      // MadelineProto 独立 daemon 日志
         'crash-fallback.log',     // bootstrap 全局错误兜底
-        'test_revolt_ipc.log',    // 测试脚本副产物（可选）
-        'test_revolt_ipc_stdout.log',
     ];
 
     /** 最近一次成功 rotate 的日期（'Ymd'），避免一天多次重复 archive */

@@ -1,11 +1,12 @@
 {
     "name": "omniphp/framework",
-    "description": "OmniPHP — The universal PHP framework. Lightweight, Workerman-based: HTTP router & middleware, query builder & migrations, Redis Stream queue, template engine, cache, i18n and structured logging.",
+    "description": "OmniPHP — The universal PHP framework. Lightweight, Fiber-native (owner888/php-server + php-async): HTTP/WS/TCP router & middleware, query builder & migrations, Redis Stream queue, template engine, cache, i18n and structured logging.",
     "type": "library",
     "license": "MIT",
     "keywords": [
         "framework",
-        "workerman",
+        "fiber",
+        "php-server",
         "async",
         "http",
         "router",
@@ -31,12 +32,10 @@
         "ext-mbstring": "*",
         "ext-pdo": "*",
         "owner888/php-async": "^1.3",
-        "owner888/php-http": "^1.1",
+        "owner888/php-http": "^1.2",
         "owner888/php-mysql": "^1.0",
         "owner888/php-redis": "^1.0",
-        "owner888/php-server": "^0.6",
-        "revolt/event-loop": "^1.1",
-        "workerman/workerman": "^5.2.4"
+        "owner888/php-server": "^0.6.3"
     },
     "require-dev": {
         "phpunit/phpunit": "^11.5"

@@ -9,8 +9,8 @@ namespace OmniPHP\Http\Middlewares;
 
 use OmniPHP\Http\Middleware;
 use OmniPHP\Http\Context;
+use OmniPHP\Http\Response;
 use OmniPHP\Cache\Redis;
-use Workerman\Protocols\Http\Response;
 
 class RateLimitMiddleware implements Middleware
 {
@@ -66,12 +66,12 @@ class RateLimitMiddleware implements Middleware
         
         // 添加限流头信息
         if (is_array($result)) {
-            $ctx->connection()->send(new Response(200, [
+            $ctx->send(200, [
                 'Content-Type' => 'application/json; charset=utf-8',
                 'X-RateLimit-Limit' => (string) $this->maxRequests,
                 'X-RateLimit-Remaining' => (string) ($this->maxRequests - $count),
                 'X-RateLimit-Reset' => (string) (time() + $this->windowSeconds), // 上界估算（精确值需多一次 TTL 查询，不值）
-            ], json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)));
+            ], json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
             return null;
         }
 

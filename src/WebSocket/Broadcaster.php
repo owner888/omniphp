@@ -4,32 +4,39 @@ declare(strict_types=1);
 
 namespace OmniPHP\WebSocket;
 
-use Workerman\Connection\TcpConnection;
+use Owner888\Server\WebSocket\WebSocketConnection;
 
 /**
- * 通用 WebSocket 连接池与消息广播器
+ * 通用 WebSocket 连接池与消息广播器（基于 `owner888/php-server` 原生 Fiber WebSocket）。
  *
- * 管理当前 Worker 进程内的活跃连接、UID 路由映射、以及心跳超时僵尸连接的主动回收清理。
+ * 管理当前 Worker 进程内的活跃连接、UID 路由映射以及心跳超时僵尸连接的主动回收清理。
  */
 class Broadcaster
 {
     public const int DEFAULT_HEARTBEAT_TIMEOUT = 60; // 默认 60 秒无心跳判定为僵尸死连接
 
-    /** @var array<int, TcpConnection> connection_id => connection */
+    /** @var array<int, WebSocketConnection> spl_object_id => connection */
     private static array $connections = [];
 
-    /** @var array<int, int> uid => connection_id */
+    /** @var array<int, int> spl_object_id => lastActiveTimestamp */
+    private static array $lastActive = [];
+
+    /** @var array<int, int> spl_object_id => uid */
+    private static array $connToUid = [];
+
+    /** @var array<int, int> uid => spl_object_id */
     private static array $uidToConnId = [];
 
     /**
      * 注册客户端连接
      */
-    public static function register(TcpConnection $connection, ?int $uid = null): void
+    public static function register(WebSocketConnection $connection, ?int $uid = null): void
     {
-        $connId = $connection->id;
-        $connection->lastActiveTime = time();
+        $connId = spl_object_id($connection);
         self::$connections[$connId] = $connection;
+        self::$lastActive[$connId] = time();
         if ($uid !== null && $uid > 0) {
+            self::$connToUid[$connId] = $uid;
             self::$uidToConnId[$uid] = $connId;
         }
     }
@@ -37,36 +44,43 @@ class Broadcaster
     /**
      * 绑定连接与业务用户 UID
      */
-    public static function bindUid(TcpConnection $connection, int $uid): void
+    public static function bindUid(WebSocketConnection $connection, int $uid): void
     {
-        $connId = $connection->id;
-        $connection->lastActiveTime = time();
+        $connId = spl_object_id($connection);
         self::$connections[$connId] = $connection;
+        self::$lastActive[$connId] = time();
+        self::$connToUid[$connId] = $uid;
         self::$uidToConnId[$uid] = $connId;
+    }
+
+    /**
+     * 获取连接绑定的 UID
+     */
+    public static function uidOf(WebSocketConnection $connection): ?int
+    {
+        return self::$connToUid[spl_object_id($connection)] ?? null;
     }
 
     /**
      * 注销连接
      */
-    public static function unregister(TcpConnection $connection): void
+    public static function unregister(WebSocketConnection $connection): void
     {
-        $connId = $connection->id;
-        unset(self::$connections[$connId]);
+        $connId = spl_object_id($connection);
+        $uid = self::$connToUid[$connId] ?? null;
+        unset(self::$connections[$connId], self::$lastActive[$connId], self::$connToUid[$connId]);
 
-        foreach (self::$uidToConnId as $uid => $cid) {
-            if ($cid === $connId) {
-                unset(self::$uidToConnId[$uid]);
-                break;
-            }
+        if ($uid !== null && (self::$uidToConnId[$uid] ?? null) === $connId) {
+            unset(self::$uidToConnId[$uid]);
         }
     }
 
     /**
      * 刷新连接活跃时间戳
      */
-    public static function touch(TcpConnection $connection): void
+    public static function touch(WebSocketConnection $connection, ?int $timestamp = null): void
     {
-        $connection->lastActiveTime = time();
+        self::$lastActive[spl_object_id($connection)] = $timestamp ?? time();
     }
 
     /**
@@ -80,12 +94,19 @@ class Broadcaster
             'type' => $type,
             'data' => $data,
             'timestamp' => time(),
-        ], JSON_UNESCAPED_UNICODE);
+        ], JSON_UNESCAPED_UNICODE) ?: '{}';
 
         $sentCount = 0;
         foreach (self::$connections as $conn) {
-            $conn->send($payload);
-            $sentCount++;
+            if (!$conn->isOpen()) {
+                continue;
+            }
+            try {
+                $conn->sendText($payload);
+                $sentCount++;
+            } catch (\Throwable) {
+                self::unregister($conn);
+            }
         }
 
         return $sentCount;
@@ -103,14 +124,25 @@ class Broadcaster
             return false;
         }
 
+        $conn = self::$connections[$connId];
+        if (!$conn->isOpen()) {
+            self::unregister($conn);
+            return false;
+        }
+
         $payload = json_encode([
             'type' => $type,
             'data' => $data,
             'timestamp' => time(),
-        ], JSON_UNESCAPED_UNICODE);
+        ], JSON_UNESCAPED_UNICODE) ?: '{}';
 
-        self::$connections[$connId]->send($payload);
-        return true;
+        try {
+            $conn->sendText($payload);
+            return true;
+        } catch (\Throwable) {
+            self::unregister($conn);
+            return false;
+        }
     }
 
     /**
@@ -124,7 +156,7 @@ class Broadcaster
         $victims = [];
 
         foreach (self::$connections as $connId => $conn) {
-            $last = (int)($conn->lastActiveTime ?? 0);
+            $last = self::$lastActive[$connId] ?? 0;
             if ($last > 0 && ($now - $last) > $timeout) {
                 $victims[] = $conn;
             }
@@ -132,36 +164,32 @@ class Broadcaster
 
         foreach ($victims as $conn) {
             self::unregister($conn);
-            $conn->close();
+            if ($conn->isOpen()) {
+                $conn->close(1001, 'Heartbeat timeout');
+            }
         }
 
         return count($victims);
     }
 
-    /**
-     * 获取当前在线连接数
-     */
     public static function count(): int
     {
         return count(self::$connections);
     }
 
     /**
-     * 获取全部在线连接
-     *
-     * @return array<int, TcpConnection>
+     * @return array<int, WebSocketConnection>
      */
     public static function allConnections(): array
     {
         return self::$connections;
     }
 
-    /**
-     * 清空全部连接记录 (供测试重置)
-     */
     public static function reset(): void
     {
         self::$connections = [];
+        self::$lastActive = [];
+        self::$connToUid = [];
         self::$uidToConnId = [];
     }
 }

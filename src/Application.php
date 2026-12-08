@@ -2,10 +2,8 @@
 
 namespace OmniPHP;
 
-use OmniPHP\Http\ClientLoop;
 use Owner888\Server\Process\SupervisorConfig;
 use Owner888\Server\ServerConfig;
-use Workerman\Worker;
 
 /**
  * 应用启动器：把每个入口（server.php / worker.php / cli 脚本）都要做的一套初始化收在一起
@@ -62,24 +60,6 @@ final class Application
 
         // 强制架构铁律巡检：杜绝业务项目私造 Context / DB / Redis
         ArchitectureGuard::verify($basePath, $options);
-    }
-
-    /**
-     * Workerman 进程级配置：pid / log / stdout 落到 RUNTIME_PATH，event loop 切 Fiber（Revolt）
-     *
-     * 必须在任何 Worker 实例化之前调用；fork 之后 child 继承 driver。
-     * 生成的文件名：{name}.pid、logs/{name}.log、logs/{name}_stdout.log。
-     */
-    public static function workerman(string $name = 'workerman'): void
-    {
-        if (!defined('RUNTIME_PATH')) {
-            throw new \RuntimeException('Application::workerman() requires RUNTIME_PATH; call Application::boot() first');
-        }
-        Worker::$eventLoopClass = \Workerman\Events\Fiber::class;
-        ClientLoop::install();
-        Worker::$pidFile    = RUNTIME_PATH . "/{$name}.pid";
-        Worker::$logFile    = RUNTIME_PATH . "/logs/{$name}.log";
-        Worker::$stdoutFile = RUNTIME_PATH . "/logs/{$name}_stdout.log";
     }
 
     /**

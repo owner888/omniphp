@@ -4,13 +4,13 @@ declare(strict_types=1);
 
 namespace OmniPHP\WebSocket;
 
-use Workerman\Connection\TcpConnection;
+use Owner888\Server\WebSocket\WebSocketConnection;
 
 /**
- * WebSocket 请求与事件上下文 (对标 Go Gin 的 Context 架构模式)
+ * WebSocket 请求与事件上下文（基于 `owner888/php-server` 原生 Fiber WebSocket）。
  *
  * 封装 WebSocket 全双工交互周期的底层连接、报文载荷、会话绑定与应答通道，
- * 实现业务 Handler 与底层 Socket 彻底解耦，并原生支持纯内存极速单元测试 Mock。
+ * 原生支持纯内存极速单元测试 Mock。
  */
 class Context
 {
@@ -27,7 +27,7 @@ class Context
      * @param array<string, mixed> $parsedData
      */
     public function __construct(
-        public readonly ?TcpConnection $connection = null,
+        public readonly ?WebSocketConnection $connection = null,
         public readonly string $raw = '',
         array $parsedData = [],
         protected ?int $mockUid = null
@@ -51,25 +51,17 @@ class Context
         );
     }
 
-    /**
-     * 获取事件动作名称 (支持 action 或 type 字段)
-     */
     public function action(): string
     {
-        return (string)($this->data['action'] ?? $this->data['type'] ?? '');
+        return (string) ($this->data['action'] ?? $this->data['type'] ?? '');
     }
 
-    /**
-     * 获取载荷入参
-     */
     public function input(string $key, mixed $default = null): mixed
     {
         return $this->data[$key] ?? $default;
     }
 
     /**
-     * 获取全部载荷数据
-     *
      * @return array<string, mixed>
      */
     public function all(): array
@@ -77,9 +69,6 @@ class Context
         return $this->data;
     }
 
-    /**
-     * 获取当前连接绑定的用户 UID
-     */
     public function uid(): ?int
     {
         if ($this->mockUid !== null) {
@@ -90,26 +79,19 @@ class Context
             return null;
         }
 
-        /** @var int|null */
-        return $this->connection->uid ?? null;
+        return Broadcaster::uidOf($this->connection);
     }
 
-    /**
-     * 绑定用户 UID 到当前连接并注册至广播器
-     */
     public function bindUid(int $uid): static
     {
         $this->mockUid = $uid;
         if ($this->connection !== null) {
-            $this->connection->uid = $uid;
             Broadcaster::bindUid($this->connection, $uid);
         }
         return $this;
     }
 
     /**
-     * 向当前连接的客户端单发结构化响应
-     *
      * @param array<string, mixed> $data
      */
     public function emit(string $type, array $data = []): bool
@@ -118,20 +100,20 @@ class Context
             'type' => $type,
             'data' => $data,
             'timestamp' => time(),
-        ], JSON_UNESCAPED_UNICODE);
+        ], JSON_UNESCAPED_UNICODE) ?: '';
 
         if ($this->connection !== null) {
-            $this->connection->send($payload);
+            if (!$this->connection->isOpen()) {
+                return false;
+            }
+            $this->connection->sendText($payload);
             return true;
         }
 
-        $this->sentMessages[] = $payload ?: '';
+        $this->sentMessages[] = $payload;
         return true;
     }
 
-    /**
-     * 发送标准错误信息给当前客户端
-     */
     public function error(string $message, int $code = -1): bool
     {
         return $this->emit('error', [
@@ -141,8 +123,6 @@ class Context
     }
 
     /**
-     * 向全服在线客户端发起广播
-     *
      * @param array<string, mixed> $data
      */
     public function broadcast(string $type, array $data = []): int
@@ -150,9 +130,6 @@ class Context
         return Broadcaster::broadcast($type, $data);
     }
 
-    /**
-     * 上下文属性传递
-     */
     public function set(string $key, mixed $value): static
     {
         $this->attributes[$key] = $value;
@@ -174,7 +151,7 @@ class Context
         return $this->raw;
     }
 
-    public function connection(): ?TcpConnection
+    public function connection(): ?WebSocketConnection
     {
         return $this->connection;
     }

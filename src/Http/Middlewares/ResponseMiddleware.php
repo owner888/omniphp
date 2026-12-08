@@ -9,8 +9,8 @@ namespace OmniPHP\Http\Middlewares;
 
 use OmniPHP\Http\Middleware;
 use OmniPHP\Http\Context;
+use OmniPHP\Http\Response;
 use OmniPHP\Http\StreamedResponse;
-use Workerman\Protocols\Http\Response;
 
 class ResponseMiddleware implements Middleware
 {

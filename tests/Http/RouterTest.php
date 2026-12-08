@@ -1,15 +1,15 @@
 <?php
 
+declare(strict_types=1);
+
 namespace OmniPHP\Tests\Http;
 
 use OmniPHP\Http\Context;
 use OmniPHP\Http\ExceptionHandler;
 use OmniPHP\Http\Middleware;
+use OmniPHP\Http\Response;
 use OmniPHP\Http\Router;
 use PHPUnit\Framework\TestCase;
-use Workerman\Connection\TcpConnection;
-use Workerman\Protocols\Http\Request;
-use Workerman\Protocols\Http\Response;
 
 final class RouterTest extends TestCase
 {
@@ -20,9 +20,9 @@ final class RouterTest extends TestCase
 
     private function dispatch(string $method, string $path): mixed
     {
-        $connection = (new \ReflectionClass(TcpConnection::class))->newInstanceWithoutConstructor();
-        $request = new Request("{$method} {$path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
-        return Router::dispatch($connection, $request);
+        $writer = Context::createMemoryWriter();
+        $request = Context::createRequest($method, $path);
+        return Router::dispatch($writer, $request);
     }
 
     private function recorder(string $name, array &$log): Middleware
@@ -129,7 +129,7 @@ final class RouterTest extends TestCase
 
         $this->assertInstanceOf(Response::class, $result);
         $this->assertSame(500, $result->getStatusCode());
-        $this->assertStringNotContainsString('secret detail', (string)$result->rawBody());
+        $this->assertStringNotContainsString('secret detail', $result->rawBody());
     }
 
     public function testWithoutExceptionHandlerThrowableBubbles(): void
