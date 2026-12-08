@@ -33,26 +33,37 @@ class RateLimitMiddleware implements Middleware
         $ip = $ctx->ip();
         $key = "{$this->prefix}:{$ip}";
 
-        // INCREX（需要 Redis >= 8.8）：计数 + 上限 + 窗口过期，单命令原子完成，
-        // 返回 [新计数, 实际增量]，实际增量为 0 = 已到上限。
-        // ENX = TTL 只在 key 新建时设置，后续请求不重置窗口。
-        // 取代旧的 get→判断→set 实现，旧实现有两个 bug：
-        //   1) get 与 set 之间非原子，并发请求丢计数；
-        //   2) 每次 set 都重置 TTL，流量不断时窗口永不过期，计数无限累积。
-        // phpredis 尚无原生方法，走 rawCommand；Redis < 8.8 会因 unknown command
-        // 抛 RedisException（故意不兜底：降级回旧版 redis 必须立刻暴露）。
-        $reply = Redis::rawCommand(
-            'INCREX', $key,
-            'BYINT', '1',
-            'UBOUND', (string) $this->maxRequests,
-            'EX', (string) $this->windowSeconds,
-            'ENX'
-        );
+        // Lua 单次原子执行固定窗口限流，兼容 Ubuntu 官方 Redis 8.0 及更早支持 EVAL 的版本。
+        // 不使用 Redis 8.8 才有的 INCREX，也不退化成非原子的 GET/SET。
+        // 仅新建 key（或修复无 TTL 的旧 key）时设置过期；已达上限不再增加计数。
+        $reply = Redis::eval(<<<'LUA'
+local raw = redis.call('GET', KEYS[1])
+local count = tonumber(raw or '0')
+if count == nil then return redis.error_reply('invalid rate-limit counter') end
+local limit = tonumber(ARGV[1])
+local window = tonumber(ARGV[2])
+if count >= limit then
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then
+        redis.call('EXPIRE', KEYS[1], window)
+        ttl = window
+    end
+    return {count, 0, ttl}
+end
+count = redis.call('INCR', KEYS[1])
+if not raw or redis.call('TTL', KEYS[1]) < 0 then
+    redis.call('EXPIRE', KEYS[1], window)
+end
+return {count, 1, redis.call('TTL', KEYS[1])}
+LUA, [$key, $this->maxRequests, $this->windowSeconds], 1);
+        if (!is_array($reply) || count($reply) !== 3) {
+            throw new \RuntimeException('Invalid Redis rate-limit response');
+        }
         $count = (int) $reply[0];
+        $retryAfter = max(1, (int) $reply[2]);
 
         // 检查是否超过限制
         if ((int) $reply[1] === 0) {
-            $retryAfter = max(1, (int) Redis::ttl($key)); // 剩余窗口，而非整窗
             return $ctx->error(
                 "Rate limit exceeded. Try again in {$retryAfter} seconds.",
                 429,
@@ -73,7 +84,7 @@ class RateLimitMiddleware implements Middleware
                 'Content-Type' => 'application/json; charset=utf-8',
                 'X-RateLimit-Limit' => (string) $this->maxRequests,
                 'X-RateLimit-Remaining' => (string) ($this->maxRequests - $count),
-                'X-RateLimit-Reset' => (string) (time() + $this->windowSeconds), // 上界估算（精确值需多一次 TTL 查询，不值）
+                'X-RateLimit-Reset' => (string) (time() + $retryAfter),
             ], (string) json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
             return null;
         }
@@ -81,7 +92,7 @@ class RateLimitMiddleware implements Middleware
         if ($result instanceof Response) {
             $result->header('X-RateLimit-Limit', (string) $this->maxRequests);
             $result->header('X-RateLimit-Remaining', (string) max(0, $this->maxRequests - $count));
-            $result->header('X-RateLimit-Reset', (string) (time() + $this->windowSeconds));
+            $result->header('X-RateLimit-Reset', (string) (time() + $retryAfter));
             return $result;
         }
         
