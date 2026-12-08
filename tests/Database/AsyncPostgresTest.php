@@ -27,7 +27,7 @@ final class AsyncPostgresTest extends TestCase
     protected function setUp(): void
     {
         Loop::reset();
-        DB::close();
+        DB::disconnect();
         DatabaseManager::closeAll();
     }
 
@@ -42,7 +42,7 @@ final class AsyncPostgresTest extends TestCase
             $this->pdo->close();
             $this->pdo = null;
         }
-        DB::close();
+        DB::disconnect();
         DatabaseManager::closeAll();
     }
 
@@ -297,6 +297,29 @@ final class AsyncPostgresTest extends TestCase
         $afterDec = DB::table('omniphp_pg_test.articles')->where('slug', 'pg-18')->first();
         self::assertSame(12, $afterDec['views']);
         self::assertSame('PG 18 Decremented', $afterDec['title']);
+
+        // Laravel DB facade & QueryBuilder alignment: select/selectOne/scalar/statement/transactionLevel/doesntExist/whereIn(subquery)/insert(multi)/Schema::hasColumns
+        self::assertSame(1, (int) DB::scalar('SELECT 1 AS ok'));
+        self::assertSame('pg-18', DB::selectOne('SELECT slug FROM omniphp_pg_test.articles WHERE slug = ?', ['pg-18'])['slug'] ?? null);
+        self::assertSame(0, DB::transactionLevel());
+        self::assertTrue(Schema::hasColumns('omniphp_pg_test.articles', ['slug', 'title', 'created_at', 'updated_at', 'deleted_at']));
+        self::assertTrue(DB::table('omniphp_pg_test.articles')->where('slug', 'no-such-slug')->doesntExist());
+
+        $subMatches = DB::table('omniphp_pg_test.articles')
+            ->whereIn('id', DB::table('omniphp_pg_test.articles')->select('id')->where('slug', 'pg-18'))
+            ->latest('id')
+            ->skip(0)
+            ->take(1)
+            ->get();
+        self::assertCount(1, $subMatches);
+        self::assertSame('pg-18', $subMatches[0]['slug']);
+
+        DB::table('omniphp_pg_test.articles')->insert([
+            ['slug' => 'batch-1', 'title' => 'Batch 1', 'views' => 1],
+            ['slug' => 'batch-2', 'title' => 'Batch 2', 'views' => 2],
+        ]);
+        self::assertSame(2, DB::table('omniphp_pg_test.articles')->whereIn('slug', ['batch-1', 'batch-2'])->count());
+        DB::table('omniphp_pg_test.articles')->whereIn('slug', ['batch-1', 'batch-2'])->delete();
 
         // Pagination, inRandomOrder (RANDOM()), and row locks (FOR UPDATE / FOR SHARE) inside transaction
         $page = DB::table('omniphp_pg_test.articles')->orderBy('id', 'ASC')->paginate(1, 2);

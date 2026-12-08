@@ -78,7 +78,7 @@ class DatabaseBootstrap
             
             // 关闭主进程的数据库连接（防止 fork 后子进程继承文件描述符）
             // 每个 Worker 会在 onWorkerStart 中通过 initWorker() 创建独立连接
-            DB::close();
+            DB::disconnect();
             Logger::debug("[DB] Pre-fork connection closed");
             
         } catch (Exception $e) {

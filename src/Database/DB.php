@@ -113,13 +113,24 @@ class DB
      * 1. 主进程：init() → 执行迁移等初始化 → close() → fork
      * 2. 子进程：在 onWorkerStart 中调用 initWorker() 创建独立连接
      */
-    public static function close(): void
+    /**
+     * 断开并关闭数据库连接（对齐 Laravel DB::disconnect()）
+     */
+    public static function disconnect(): void
     {
         if (self::$pdo instanceof AsyncMysqlPdo || self::$pdo instanceof AsyncPostgresPdo) {
             self::$pdo->close();
         }
         self::$pdo = null;
         self::$inTransaction = false;
+    }
+
+    /**
+     * @deprecated 请使用对齐 Laravel 的 DB::disconnect()
+     */
+    public static function close(): void
+    {
+        self::disconnect();
     }
     
     /**
@@ -172,6 +183,14 @@ class DB
         return false;
     }
     
+    /**
+     * 当前事务层级（对齐 Laravel Connection::transactionLevel()）
+     */
+    public static function transactionLevel(): int
+    {
+        return self::inTransaction() ? 1 : 0;
+    }
+
     /**
      * 是否在事务中
      */
@@ -310,47 +329,134 @@ class DB
     }
     
     /**
-     * 执行原始 SQL（带自动重连，事务中不重连）
+     * 执行 SELECT 查询（对齐 Laravel DB::select()，带自动重连，事务中不重连）
      */
-    public static function query(string $sql, array $bindings = []): array
+    public static function select(string $query, array $bindings = []): array
     {
         try {
-            $stmt = self::connection()->prepare($sql);
+            $stmt = self::connection()->prepare($query);
             $stmt->execute($bindings);
             return $stmt->fetchAll();
         } catch (\PDOException $e) {
             // 事务中不自动重连（重连后事务状态会丢失，必须让上层重试整个事务）
             if (!self::inTransaction() && self::isConnectionError($e)) {
-                Logger::warning("[DB] Connection lost, reconnecting for query...");
+                Logger::warning("[DB] Connection lost, reconnecting for select...");
                 self::reconnect();
-                $stmt = self::connection()->prepare($sql);
+                $stmt = self::connection()->prepare($query);
                 $stmt->execute($bindings);
                 return $stmt->fetchAll();
             }
             throw $e;
         }
     }
-    
+
     /**
-     * 执行插入/更新/删除（带自动重连，事务中不重连）
+     * 执行 SELECT 查询并返回首行（对齐 Laravel DB::selectOne()）
      */
-    public static function execute(string $sql, array $bindings = []): int
+    public static function selectOne(string $query, array $bindings = []): ?array
+    {
+        $rows = self::select($query, $bindings);
+        return $rows[0] ?? null;
+    }
+
+    /**
+     * 执行 SELECT 查询并返回首行首列标量值（对齐 Laravel DB::scalar()）
+     */
+    public static function scalar(string $query, array $bindings = []): mixed
+    {
+        $row = self::selectOne($query, $bindings);
+        if ($row === null || $row === []) {
+            return null;
+        }
+        return array_values($row)[0] ?? null;
+    }
+
+    /**
+     * 执行通用 SQL 语句并返回布尔值（对齐 Laravel DB::statement()）
+     */
+    public static function statement(string $query, array $bindings = []): bool
     {
         try {
-            $stmt = self::connection()->prepare($sql);
+            $stmt = self::connection()->prepare($query);
+            return $stmt->execute($bindings);
+        } catch (\PDOException $e) {
+            if (!self::inTransaction() && self::isConnectionError($e)) {
+                Logger::warning("[DB] Connection lost, reconnecting for statement...");
+                self::reconnect();
+                $stmt = self::connection()->prepare($query);
+                return $stmt->execute($bindings);
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * 执行写操作并返回受影响行数（对齐 Laravel DB::affectingStatement()）
+     */
+    public static function affectingStatement(string $query, array $bindings = []): int
+    {
+        try {
+            $stmt = self::connection()->prepare($query);
             $stmt->execute($bindings);
             return $stmt->rowCount();
         } catch (\PDOException $e) {
-            // 事务中不自动重连
             if (!self::inTransaction() && self::isConnectionError($e)) {
-                Logger::warning("[DB] Connection lost, reconnecting for execute...");
+                Logger::warning("[DB] Connection lost, reconnecting for affectingStatement...");
                 self::reconnect();
-                $stmt = self::connection()->prepare($sql);
+                $stmt = self::connection()->prepare($query);
                 $stmt->execute($bindings);
                 return $stmt->rowCount();
             }
             throw $e;
         }
+    }
+
+    /**
+     * 执行原始 INSERT（对齐 Laravel DB::insert()）
+     */
+    public static function insert(string $query, array $bindings = []): bool
+    {
+        return self::statement($query, $bindings);
+    }
+
+    /**
+     * 执行原始 UPDATE 并返回受影响行数（对齐 Laravel DB::update()）
+     */
+    public static function update(string $query, array $bindings = []): int
+    {
+        return self::affectingStatement($query, $bindings);
+    }
+
+    /**
+     * 执行原始 DELETE 并返回受影响行数（对齐 Laravel DB::delete()）
+     */
+    public static function delete(string $query, array $bindings = []): int
+    {
+        return self::affectingStatement($query, $bindings);
+    }
+
+    /**
+     * 执行无预处理原始 DDL/多语句 SQL（对齐 Laravel DB::unprepared()）
+     */
+    public static function unprepared(string $query): bool
+    {
+        return self::connection()->exec($query) !== false;
+    }
+
+    /**
+     * @deprecated 请使用对齐 Laravel 的 DB::select()
+     */
+    public static function query(string $sql, array $bindings = []): array
+    {
+        return self::select($sql, $bindings);
+    }
+
+    /**
+     * @deprecated 请使用对齐 Laravel 的 DB::statement() / DB::affectingStatement()
+     */
+    public static function execute(string $sql, array $bindings = []): int
+    {
+        return self::affectingStatement($sql, $bindings);
     }
     
     /**

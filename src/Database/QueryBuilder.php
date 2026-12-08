@@ -89,6 +89,21 @@ class QueryBuilder
     public function select(string ...$columns): self
     {
         $this->select = array_map(fn($col) => $this->escapeColumnExpr($col), $columns);
+        $this->selectBindings = [];
+        return $this;
+    }
+
+    /**
+     * 追加查询列（移植自 Laravel Query\Builder::addSelect）
+     */
+    public function addSelect(string ...$columns): self
+    {
+        if ($this->select === ['*']) {
+            $this->select = [];
+        }
+        foreach ($columns as $col) {
+            $this->select[] = $this->escapeColumnExpr($col);
+        }
         return $this;
     }
 
@@ -361,33 +376,56 @@ class QueryBuilder
     }
     
     /**
-     * WHERE IN
+     * WHERE IN（移植自 Laravel Query\Builder::whereIn，原生支持数组与子查询）
      */
-    public function whereIn(string $column, array $values): self
+    public function whereIn(string $column, array|callable|QueryBuilder $values, string $boolean = 'and', bool $not = false): self
     {
+        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+        $operator = $not ? 'NOT IN' : 'IN';
+
+        if ($values instanceof QueryBuilder || (is_callable($values) && !is_array($values))) {
+            $sub = $this->resolveSubQuery($values);
+            $this->where[] = [
+                'type' => $type,
+                'raw' => true,
+                'expression' => $this->escapeColumn($column) . " {$operator} ({$sub['sql']})",
+                'bindings' => $sub['bindings'],
+            ];
+            return $this;
+        }
+
         $this->where[] = [
-            'type' => 'AND',
+            'type' => $type,
             'column' => $this->escapeColumn($column),
-            'operator' => 'IN',
-            'value' => array_values($values)
+            'operator' => $operator,
+            'value' => array_values($values),
         ];
-        
+
         return $this;
     }
-    
+
     /**
-     * WHERE NOT IN
+     * OR WHERE IN（移植自 Laravel Query\Builder::orWhereIn）
      */
-    public function whereNotIn(string $column, array $values): self
+    public function orWhereIn(string $column, array|callable|QueryBuilder $values): self
     {
-        $this->where[] = [
-            'type' => 'AND',
-            'column' => $this->escapeColumn($column),
-            'operator' => 'NOT IN',
-            'value' => array_values($values)
-        ];
-        
-        return $this;
+        return $this->whereIn($column, $values, 'or', false);
+    }
+
+    /**
+     * WHERE NOT IN（移植自 Laravel Query\Builder::whereNotIn，原生支持数组与子查询）
+     */
+    public function whereNotIn(string $column, array|callable|QueryBuilder $values, string $boolean = 'and'): self
+    {
+        return $this->whereIn($column, $values, $boolean, true);
+    }
+
+    /**
+     * OR WHERE NOT IN（移植自 Laravel Query\Builder::orWhereNotIn）
+     */
+    public function orWhereNotIn(string $column, array|callable|QueryBuilder $values): self
+    {
+        return $this->whereIn($column, $values, 'or', true);
     }
     
     /**
@@ -449,6 +487,21 @@ class QueryBuilder
             'bindings' => $bindings,
         ];
         
+        return $this;
+    }
+
+    /**
+     * OR 原始 WHERE 表达式（移植自 Laravel Query\Builder::orWhereRaw）
+     */
+    public function orWhereRaw(string $sql, array $bindings = []): self
+    {
+        $this->where[] = [
+            'type' => 'OR',
+            'raw' => true,
+            'expression' => $sql,
+            'bindings' => $bindings,
+        ];
+
         return $this;
     }
 
@@ -855,13 +908,71 @@ class QueryBuilder
         $this->limit = $limit;
         return $this;
     }
-    
+
+    /**
+     * limit 别名（移植自 Laravel Query\Builder::take）
+     */
+    public function take(int $value): self
+    {
+        return $this->limit($value);
+    }
+
     /**
      * 偏移量
      */
     public function offset(int $offset): self
     {
         $this->offset = $offset;
+        return $this;
+    }
+
+    /**
+     * offset 别名（移植自 Laravel Query\Builder::skip）
+     */
+    public function skip(int $value): self
+    {
+        return $this->offset($value);
+    }
+
+    /**
+     * 按时间倒序（移植自 Laravel Query\Builder::latest）
+     */
+    public function latest(string $column = 'created_at'): self
+    {
+        return $this->orderBy($column, 'DESC');
+    }
+
+    /**
+     * 按时间正序（移植自 Laravel Query\Builder::oldest）
+     */
+    public function oldest(string $column = 'created_at'): self
+    {
+        return $this->orderBy($column, 'ASC');
+    }
+
+    /**
+     * 清空已有排序并可选重新排序（移植自 Laravel Query\Builder::reorder）
+     */
+    public function reorder(?string $column = null, string $direction = 'asc'): self
+    {
+        $this->orderBy = [];
+        if ($column !== null) {
+            return $this->orderBy($column, $direction);
+        }
+        return $this;
+    }
+
+    /**
+     * 条件回调（移植自 Laravel Conditionable::when）
+     */
+    public function when(mixed $value, callable $callback, ?callable $default = null): self
+    {
+        if ($value) {
+            return $callback($this, $value) ?? $this;
+        }
+        if ($default !== null) {
+            return $default($this, $value) ?? $this;
+        }
         return $this;
     }
     
@@ -1003,6 +1114,14 @@ class QueryBuilder
     public function exists(): bool
     {
         return $this->count() > 0;
+    }
+
+    /**
+     * 是否不存在（移植自 Laravel Query\Builder::doesntExist）
+     */
+    public function doesntExist(): bool
+    {
+        return !$this->exists();
     }
     
     /**
@@ -1520,19 +1639,28 @@ class QueryBuilder
     }
     
     /**
-     * 插入数据 (成功时返回自增 ID 或 true)
+     * 插入数据（移植自 Laravel Query\Builder::insert，同时支持单行关联数组与多行二维数组）
      */
-    public function insert(array $data): int|bool
+    public function insert(array $values): int|bool
     {
-        return $this->executeQuery(function() use ($data) {
-            $columns = implode(', ', array_map(fn($col) => $this->escapeId($col), array_keys($data)));
-            $placeholders = implode(', ', array_fill(0, count($data), '?'));
+        if (empty($values)) {
+            return true;
+        }
+
+        // Laravel 兼容：传入多行列表 [[...], [...]] 自动分批批量写入
+        if (array_is_list($values) && is_array($values[0] ?? null)) {
+            return $this->insertBatch($values) >= 0;
+        }
+
+        return $this->executeQuery(function() use ($values) {
+            $columns = implode(', ', array_map(fn($col) => $this->escapeId($col), array_keys($values)));
+            $placeholders = implode(', ', array_fill(0, count($values), '?'));
             
             $sql = "INSERT INTO {$this->table} ({$columns}) VALUES ({$placeholders})";
             $this->lastExecutedSql = $sql;
             
             $stmt = $this->pdo->prepare($sql);
-            $res = $stmt->execute(array_values($data));
+            $res = $stmt->execute(array_values($values));
             if (!$res) {
                 return false;
             }
@@ -1542,6 +1670,29 @@ class QueryBuilder
             $lastId = $this->pdo->lastInsertId();
             return ($lastId && is_numeric($lastId) && (int)$lastId > 0) ? (int)$lastId : true;
         });
+    }
+
+    /**
+     * 存在则更新、不存在则插入（移植自 Laravel Query\Builder::updateOrInsert）
+     */
+    public function updateOrInsert(array $attributes, array $values = []): bool
+    {
+        $check = new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table)));
+        foreach ($attributes as $k => $v) {
+            $check->where((string) $k, $v);
+        }
+        if (!$check->exists()) {
+            return (bool) (new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table))))
+                ->insert(array_merge($attributes, $values));
+        }
+        if (empty($values)) {
+            return true;
+        }
+        $upd = new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table)));
+        foreach ($attributes as $k => $v) {
+            $upd->where((string) $k, $v);
+        }
+        return $upd->update($values) >= 0;
     }
     
     /**

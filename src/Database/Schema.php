@@ -88,12 +88,9 @@ class Schema
     }
     
     /**
-     * 删除列（兼容旧版 SQLite）
-     * 
-     * SQLite < 3.35.0 不支持 ALTER TABLE DROP COLUMN，
-     * 需要重建表来删除列（数据不丢失）
+     * 删除列（对齐 Laravel Schema::dropColumns()，兼容旧版 SQLite）
      */
-    public static function dropColumn(string $table, string|array $columns): void
+    public static function dropColumns(string $table, string|array $columns): void
     {
         $columns = is_array($columns) ? $columns : [$columns];
         
@@ -101,13 +98,12 @@ class Schema
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
         if ($driver === 'mysql' || $driver === 'pgsql') {
-            // MySQL / PostgreSQL 直接 DROP COLUMN
             foreach ($columns as $col) {
                 if (self::hasColumn($table, $col)) {
                     $escapedTable = DB::escapeIdentifier($table);
                     $escapedCol = DB::escapeIdentifier($col);
                     $ifExists = $driver === 'pgsql' ? 'IF EXISTS ' : '';
-                    DB::execute("ALTER TABLE {$escapedTable} DROP COLUMN {$ifExists}{$escapedCol}");
+                    DB::statement("ALTER TABLE {$escapedTable} DROP COLUMN {$ifExists}{$escapedCol}");
                 }
             }
             return;
@@ -163,6 +159,39 @@ class Schema
         });
     }
     
+    /**
+     * @deprecated 请使用对齐 Laravel 的 Schema::dropColumns()
+     */
+    public static function dropColumn(string $table, string|array $columns): void
+    {
+        self::dropColumns($table, $columns);
+    }
+
+    /**
+     * 重命名表（对齐 Laravel Schema::rename()）
+     */
+    public static function rename(string $from, string $to): void
+    {
+        $escapedFrom = DB::escapeIdentifier($from);
+        $escapedTo = DB::escapeIdentifier($to);
+        DB::statement("ALTER TABLE {$escapedFrom} RENAME TO {$escapedTo}");
+    }
+
+    /**
+     * 检查表是否同时存在全部指定列（对齐 Laravel Schema::hasColumns()）
+     *
+     * @param list<string> $columns
+     */
+    public static function hasColumns(string $table, array $columns): bool
+    {
+        foreach ($columns as $column) {
+            if (!self::hasColumn($table, $column)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * 重命名列（兼容旧版 SQLite）
      * 
@@ -773,11 +802,27 @@ class Blueprint
     }
 
     /**
+     * 带时区日期时间字段（对齐 Laravel Blueprint::dateTimeTz()）
+     */
+    public function dateTimeTz(string $column): Column
+    {
+        return $this->addColumn($column, 'DATETIME');
+    }
+
+    /**
      * 时间戳字段
      */
     public function timestamp(string $name): Column
     {
         return $this->addColumn($name, 'TIMESTAMP');
+    }
+
+    /**
+     * 带时区时间戳字段（对齐 Laravel Blueprint::timestampTz()）
+     */
+    public function timestampTz(string $column): Column
+    {
+        return $this->addColumn($column, 'TIMESTAMP');
     }
 
     // ════════════════════════════════════════════════════════════════════════
@@ -910,13 +955,30 @@ class Blueprint
         
         return $this;
     }
+
+    /**
+     * 带时区 created_at / updated_at（对齐 Laravel Blueprint::timestampsTz()）
+     */
+    public function timestampsTz(): self
+    {
+        return $this->timestamps();
+    }
     
     /**
      * 软删除字段
      */
-    public function softDeletes(): self
+    public function softDeletes(string $column = 'deleted_at'): self
     {
-        $this->dateTime('deleted_at')->nullable();
+        $this->dateTime($column)->nullable();
+        return $this;
+    }
+
+    /**
+     * 带时区软删除字段（对齐 Laravel Blueprint::softDeletesTz()）
+     */
+    public function softDeletesTz(string $column = 'deleted_at'): self
+    {
+        $this->dateTimeTz($column)->nullable();
         return $this;
     }
     
