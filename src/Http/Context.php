@@ -29,8 +29,21 @@ class Context
     private ?string $cachedRawBody = null;
     /** @var ?array<string, mixed> */
     private ?array $cachedPost = null;
+    /** @var ?array<string, mixed> */
+    private ?array $cachedFiles = null;
+    /** @var list<string> 自动创建的 multipart 临时文件，请求结束后如未被移动则清理 */
+    private array $tempUploadFiles = [];
     /** @var ?array<string, string> */
     private ?array $cachedCookies = null;
+
+    public function __destruct()
+    {
+        foreach ($this->tempUploadFiles as $tmpFile) {
+            if (is_file($tmpFile)) {
+                unlink($tmpFile);
+            }
+        }
+    }
 
     public function __construct(
         ResponseWriter $writer,
@@ -221,9 +234,45 @@ class Context
         return $this->request->header($key, is_string($default) ? $default : null) ?? $default;
     }
 
-    public function host(): string
+    public function host(bool $withoutPort = false): string
     {
-        return (string) ($this->header('host') ?? '127.0.0.1');
+        $host = (string) ($this->header('host') ?? '127.0.0.1');
+        if (!$withoutPort) {
+            return $host;
+        }
+        if (str_starts_with($host, '[')) {
+            $end = strpos($host, ']');
+            return $end !== false ? substr($host, 0, $end + 1) : $host;
+        }
+        $colon = strpos($host, ':');
+        return $colon !== false ? substr($host, 0, $colon) : $host;
+    }
+
+    public function queryString(): string
+    {
+        return $this->request->queryString;
+    }
+
+    /**
+     * 获取上传文件列表（原生解析 multipart/form-data）。
+     *
+     * @return mixed 未传 $key 返回全部上传文件数组；传 $key 返回对应文件信息或 null
+     */
+    public function files(?string $key = null): mixed
+    {
+        $this->parseServerPost();
+        $files = $this->cachedFiles ?? [];
+        return $key === null ? $files : ($files[$key] ?? null);
+    }
+
+    /**
+     * 兼容注入手工解析的文件数组（如自定义边界 multipart）。
+     *
+     * @param array<string, mixed> $files
+     */
+    public function setUploadedFiles(array $files): void
+    {
+        $this->cachedFiles = $files;
     }
 
     public function method(): string
@@ -507,12 +556,91 @@ class Context
             return $this->cachedPost;
         }
         $this->cachedPost = [];
-        $contentType = strtolower((string) ($this->header('content-type') ?? ''));
-        if (str_contains($contentType, 'application/x-www-form-urlencoded')) {
+        $this->cachedFiles = [];
+        $contentType = (string) ($this->header('content-type') ?? '');
+        $lowerCt = strtolower($contentType);
+        if (str_contains($lowerCt, 'application/x-www-form-urlencoded')) {
             parse_str($this->rawBody(), $parsed);
             $this->cachedPost = $parsed;
+        } elseif (str_contains($lowerCt, 'multipart/form-data')) {
+            $this->parseMultipart($contentType, $this->rawBody());
         }
         return $this->cachedPost;
+    }
+
+    private function parseMultipart(string $contentType, string $rawBody): void
+    {
+        if (!preg_match('/boundary=(?:"([^"]+)"|([^;\s]+))/i', $contentType, $m)) {
+            return;
+        }
+        $boundary = $m[1] !== '' ? $m[1] : ($m[2] ?? '');
+        if ($boundary === '') {
+            return;
+        }
+
+        $parts = explode('--' . $boundary, $rawBody);
+        array_shift($parts);
+
+        foreach ($parts as $part) {
+            if ($part === '' || str_starts_with($part, '--')) {
+                continue;
+            }
+            $part = ltrim($part, "\r\n");
+            $sep = strpos($part, "\r\n\r\n");
+            if ($sep === false) {
+                continue;
+            }
+
+            $rawHeaders = substr($part, 0, $sep);
+            $body = substr($part, $sep + 4);
+            if (str_ends_with($body, "\r\n")) {
+                $body = substr($body, 0, -2);
+            }
+
+            $partHeaders = [];
+            foreach (explode("\r\n", $rawHeaders) as $line) {
+                $colon = strpos($line, ':');
+                if ($colon !== false) {
+                    $partHeaders[strtolower(trim(substr($line, 0, $colon)))] = trim(substr($line, $colon + 1));
+                }
+            }
+
+            $disposition = $partHeaders['content-disposition'] ?? '';
+            if (!preg_match('/\bname="([^"]+)"/', $disposition, $nm)) {
+                continue;
+            }
+            $fieldName = $nm[1];
+
+            if (preg_match('/\bfilename="([^"]*)"/', $disposition, $fm)) {
+                $fileName = $fm[1];
+                $tmpPath = tempnam(sys_get_temp_dir(), 'omniphp_up_');
+                if ($tmpPath === false) {
+                    continue;
+                }
+                file_put_contents($tmpPath, $body);
+                $this->tempUploadFiles[] = $tmpPath;
+                $fileInfo = [
+                    'name'     => $fileName,
+                    'tmp_name' => $tmpPath,
+                    'size'     => strlen($body),
+                    'error'    => UPLOAD_ERR_OK,
+                    'type'     => $partHeaders['content-type'] ?? 'application/octet-stream',
+                ];
+                if (str_ends_with($fieldName, '[]')) {
+                    $base = substr($fieldName, 0, -2);
+                    $this->cachedFiles[$base][] = $fileInfo;
+                } else {
+                    $this->cachedFiles[$fieldName] = $fileInfo;
+                }
+            } else {
+                if (str_ends_with($fieldName, '[]')) {
+                    $base = substr($fieldName, 0, -2);
+                    $this->cachedPost[$base][] = $body;
+                } else {
+                    $this->cachedPost[$fieldName] = $body;
+                }
+            }
+        }
     }
 
     /** @return array<string, string> */

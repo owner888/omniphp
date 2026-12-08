@@ -61,4 +61,42 @@ final class ContextTest extends TestCase
         $this->assertSame(777, $invokedContext->customPlayerId());
         Router::clear();
     }
+
+    public function testHostWithoutPortSessionIdAndMultipartUpload(): void
+    {
+        $boundary = '----OmniTestBoundary';
+        $multipart = "--{$boundary}\r\n"
+            . "Content-Disposition: form-data; name=\"title\"\r\n\r\n"
+            . "Hello Book\r\n"
+            . "--{$boundary}\r\n"
+            . "Content-Disposition: form-data; name=\"book\"; filename=\"demo.txt\"\r\n"
+            . "Content-Type: text/plain\r\n\r\n"
+            . "chapter 1\r\n"
+            . "--{$boundary}--\r\n";
+
+        $req = Context::createRequest(
+            method: 'POST',
+            path: '/upload?lang=en',
+            headers: [
+                'Host'         => 'omniphp.com:9527',
+                'Cookie'       => 'foo=bar; PHPSESSID=sess_xyz123',
+                'Content-Type' => "multipart/form-data; boundary={$boundary}",
+            ],
+            body: $multipart,
+        );
+        $ctx = new Context(Context::createMemoryWriter(), $req);
+
+        self::assertSame('omniphp.com:9527', $ctx->host());
+        self::assertSame('omniphp.com', $ctx->host(true));
+        self::assertSame('lang=en', $ctx->queryString());
+        self::assertSame('sess_xyz123', \OmniPHP\Http\Session::getSessionId($req));
+        self::assertSame('sess_xyz123', \OmniPHP\Http\Session::getSessionId($ctx));
+        self::assertSame('Hello Book', $ctx->post('title'));
+
+        $file = $ctx->files('book');
+        self::assertIsArray($file);
+        self::assertSame('demo.txt', $file['name']);
+        self::assertSame('text/plain', $file['type']);
+        self::assertSame('chapter 1', file_get_contents($file['tmp_name']));
+    }
 }

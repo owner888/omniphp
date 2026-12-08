@@ -14,6 +14,7 @@ namespace OmniPHP\Http;
 
 use OmniPHP\Cache\Redis;
 use OmniPHP\Logger;
+use Owner888\Server\Http\Request as ServerRequest;
 
 class Session
 {
@@ -29,12 +30,29 @@ class Session
     }
     
     /**
-     * 从 Cookie 获取 Session ID
+     * 从 Cookie 获取 Session ID（支持 ServerRequest 或 Context）
      */
-    public static function getSessionId($request): ?string
+    public static function getSessionId(ServerRequest|Context $request): ?string
     {
-        $cookie = $request->cookie('PHPSESSID');
-        return $cookie ?: null;
+        if ($request instanceof Context) {
+            $cookie = $request->cookie('PHPSESSID');
+            return is_string($cookie) && $cookie !== '' ? $cookie : null;
+        }
+
+        foreach ($request->headerValues('cookie') as $header) {
+            foreach (explode(';', $header) as $pair) {
+                $eq = strpos($pair, '=');
+                if ($eq === false) {
+                    continue;
+                }
+                if (trim(substr($pair, 0, $eq)) === 'PHPSESSID') {
+                    $val = urldecode(trim(substr($pair, $eq + 1)));
+                    return $val !== '' ? $val : null;
+                }
+            }
+        }
+
+        return null;
     }
     
     /**
