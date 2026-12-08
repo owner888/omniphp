@@ -5,10 +5,14 @@ declare(strict_types=1);
 namespace OmniPHP\Queue;
 
 use Exception;
+use Fiber;
 use OmniPHP\Config;
 use Owner888\Async\AbortController;
 use Owner888\Async\AbortError;
-use Workerman\Timer;
+use Owner888\Async\AbortSignal;
+use Owner888\Async\Async;
+use Owner888\Async\Deferred;
+use Owner888\Async\Loop;
 use Workerman\Worker;
 
 /**
@@ -20,7 +24,7 @@ class Consumer
     private array $handlers;
     private bool $running = false;
     private bool $started = false;
-    private ?int $timerId = null;
+    private ?string $timerId = null;
     private ?AbortController $abort = null;
     private array $claimedTasks = [];
     private float $nextClaimAt = 0.0;
@@ -59,7 +63,7 @@ class Consumer
     }
 
     /**
-     * 开始消费任务
+     * 以非阻塞调度方式开始消费任务（兼容 Workerman Fiber 与原生 php-async Loop）。
      */
     public function consume(): void
     {
@@ -67,13 +71,7 @@ class Consumer
             return;
         }
 
-        echo "[Consumer] Started at " . date('Y-m-d H:i:s') . "\n";
-        $stats = $this->queue->stats();
-        echo "[Consumer] Mode: {$stats['mode']}\n";
-        echo "[Consumer] Listening on queue: {$stats['queue']}\n";
-        if (($stats['mode'] ?? '') === 'streams') {
-            echo "[Consumer] Listening on stream: {$stats['stream']} (group: {$stats['group']})\n";
-        }
+        $this->printStartupBanner();
 
         $this->started = true;
         $this->running = true;
@@ -81,20 +79,115 @@ class Consumer
         $this->schedule(0.001);
     }
 
+    /**
+     * 以原生 Fiber 协程循环运行消费者，直到收到 $stop 信号或调用 stop() / 超过内存上限。
+     * 适用于 `FiberServer::addWorker()` 后台进程。
+     */
+    public function run(?AbortSignal $stop = null): void
+    {
+        if ($this->started) {
+            return;
+        }
+
+        $this->printStartupBanner();
+
+        $this->started = true;
+        $this->running = true;
+        $this->abort = new AbortController();
+
+        $stopHook = null;
+        if ($stop !== null) {
+            if ($stop->aborted()) {
+                $this->stop();
+                return;
+            }
+            $stopHook = $stop->onAbort(fn () => $this->stop());
+        }
+
+        try {
+            while ($this->running) {
+                $delay = $this->tickOnce();
+                if (!$this->running) {
+                    break;
+                }
+                $this->sleepAbortable($delay, $this->abort->signal);
+            }
+        } catch (AbortError) {
+            // stop() 或外部 $stop 信号触发的优雅退出
+        } finally {
+            if ($stop !== null && $stopHook !== null) {
+                $stop->removeListener($stopHook);
+            }
+        }
+    }
+
+    private function printStartupBanner(): void
+    {
+        echo "[Consumer] Started at " . date('Y-m-d H:i:s') . "\n";
+        $stats = $this->queue->stats();
+        echo "[Consumer] Mode: {$stats['mode']}\n";
+        echo "[Consumer] Listening on queue: {$stats['queue']}\n";
+        if (($stats['mode'] ?? '') === 'streams') {
+            echo "[Consumer] Listening on stream: {$stats['stream']} (group: {$stats['group']})\n";
+        }
+    }
+
+    private function sleepAbortable(float $seconds, AbortSignal $signal): void
+    {
+        if ($signal->aborted()) {
+            return;
+        }
+
+        $done = new Deferred();
+        $timerId = Loop::scheduler()->delay($seconds, static function () use ($done): void {
+            if (!$done->isComplete()) {
+                $done->complete(null);
+            }
+        });
+        $abortHook = $signal->onAbort(static function () use ($done, $timerId): void {
+            Loop::scheduler()->cancel($timerId);
+            if (!$done->isComplete()) {
+                $done->complete(null);
+            }
+        });
+
+        try {
+            $done->future->await();
+        } finally {
+            Loop::scheduler()->cancel($timerId);
+            $signal->removeListener($abortHook);
+        }
+    }
+
     private function schedule(float $delay): void
     {
-        if ($this->running) {
-            $this->timerId = Timer::delay($delay, $this->tick(...));
+        if (!$this->running) {
+            return;
         }
+        $this->timerId = Loop::scheduler()->delay($delay, function (): void {
+            $this->timerId = null;
+            if (!$this->running) {
+                return;
+            }
+            if (Fiber::getCurrent() === null) {
+                Async::spawn($this->tick(...));
+            } else {
+                $this->tick();
+            }
+        });
     }
 
     private function tick(): void
     {
-        $this->timerId = null;
         if (!$this->running) {
             return;
         }
+        $delay = $this->tickOnce();
+        $this->schedule($delay);
+    }
 
+    private function tickOnce(): float
+    {
         $delay = 0.001;
         try {
             // 每轮最多处理一个任务；任务完成后才安排下一轮，避免 Fiber 挂起时重入。
@@ -121,9 +214,9 @@ class Consumer
         } catch (\Throwable $e) {
             echo "[ERROR] Consumer error: " . $e->getMessage() . "\n";
             $delay = 1.0;
-        } finally {
-            $this->schedule($delay);
         }
+
+        return $delay;
     }
 
     /**
@@ -204,8 +297,10 @@ class Consumer
         if ($memory > $maxMemory) {
             echo "[WARNING] Memory usage: " . round($memory / 1024 / 1024, 2) . "MB, restarting...\n";
             $this->stop();
-            // 当前消费者运行在独立 Worker，退出后由 master 拉起新进程。
-            Worker::stopAll();
+            // 当前消费者运行在独立 Worker：Workerman 模式调用 stopAll()，Fiber 模式下 run() 退出后由 Master 自动拉起新进程。
+            if (class_exists(Worker::class, false) && Worker::$globalEvent !== null) {
+                Worker::stopAll();
+            }
         }
     }
 
@@ -220,7 +315,7 @@ class Consumer
         $this->running = false;
         $this->abort?->abort('Consumer stopping');
         if ($this->timerId !== null) {
-            Timer::del($this->timerId);
+            Loop::scheduler()->cancel($this->timerId);
             $this->timerId = null;
         }
         // 未处理的 claimed 消息不 ack，留在 Redis pending 供之后恢复。

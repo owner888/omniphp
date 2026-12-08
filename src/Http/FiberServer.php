@@ -8,6 +8,7 @@ use Closure;
 use OmniPHP\Logger;
 use Owner888\Async\AbortSignal;
 use Owner888\Async\Async;
+use Owner888\Async\Deferred;
 use Owner888\Server\Connection;
 use Owner888\Server\Http\HttpServer;
 use Owner888\Server\Http\Request as ServerRequest;
@@ -206,6 +207,29 @@ final class FiberServer
     public static function clearServices(): void
     {
         self::$extraServices = [];
+    }
+
+    /**
+     * 挂起当前 Fiber 直到 `$stop` 信号触发（用于纯定时器驱动的后台 Worker 进程）。
+     */
+    public static function awaitStop(AbortSignal $stop): void
+    {
+        if ($stop->aborted()) {
+            return;
+        }
+
+        $done = new Deferred();
+        $hook = $stop->onAbort(static function () use ($done): void {
+            if (!$done->isComplete()) {
+                $done->complete(null);
+            }
+        });
+
+        try {
+            $done->future->await();
+        } finally {
+            $stop->removeListener($hook);
+        }
     }
 
     /**

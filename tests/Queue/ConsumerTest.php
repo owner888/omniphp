@@ -8,19 +8,19 @@ use OmniPHP\Config;
 use OmniPHP\Queue\Consumer;
 use OmniPHP\Queue\HandlerInterface;
 use OmniPHP\Queue\RedisQueue;
+use Owner888\Async\AbortController;
 use Owner888\Async\AbortSignal;
+use Owner888\Async\Async;
+use Owner888\Async\Loop;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
-use Workerman\Events\Fiber;
-use Workerman\Timer;
 
 final class ConsumerTest extends TestCase
 {
     #[RunInSeparateProcess]
     public function testConsumerUsesBlockingPopWithAbortSignalAndYieldsBetweenJobs(): void
     {
-        $loop = new Fiber();
-        Timer::init($loop);
+        Loop::reset();
         $queue = $this->createMock(RedisQueue::class);
         $queue->method('stats')->willReturn(['mode' => 'streams', 'queue' => 'default', 'stream' => 'stream:test', 'group' => 'group:test']);
         $queue->method('cleanupStaleConsumers')->willReturn(['removed' => 0, 'kept' => 0, 'reclaimed_pending' => 0]);
@@ -31,7 +31,7 @@ final class ConsumerTest extends TestCase
         $heartbeat = false;
         $queue->expects(self::once())->method('failed')->willReturnCallback(function (array $task, string $error) use (&$handled, &$heartbeat): void {
             $handled[] = $task['id'];
-            Timer::delay(0, function () use (&$heartbeat): void {
+            Loop::scheduler()->delay(0.0, function () use (&$heartbeat): void {
                 $heartbeat = true;
             });
         });
@@ -55,13 +55,13 @@ final class ConsumerTest extends TestCase
             if (++$pops === 1) {
                 return $fresh;
             }
-            Timer::delay(0, $consumer->stop(...));
+            Loop::scheduler()->delay(0.0, $consumer->stop(...));
             return null;
         });
         $consumer->consume();
         $consumer->consume();
         self::assertSame([], $handled);
-        $loop->run();
+        Loop::get()->run();
 
         self::assertInstanceOf(AbortSignal::class, $seenSignal);
         self::assertTrue($seenSignal->aborted(), 'stop() must abort the consumer signal');
@@ -74,8 +74,7 @@ final class ConsumerTest extends TestCase
     #[RunInSeparateProcess]
     public function testPopErrorBacksOffWithoutBlockingTimer(): void
     {
-        $loop = new Fiber();
-        Timer::init($loop);
+        Loop::reset();
         $queue = $this->createMock(RedisQueue::class);
         $queue->method('stats')->willReturn(['mode' => 'streams', 'queue' => 'default', 'stream' => 'stream:test', 'group' => 'group:test']);
         $queue->method('cleanupStaleConsumers')->willReturn(['removed' => 0, 'kept' => 0, 'reclaimed_pending' => 0]);
@@ -83,8 +82,45 @@ final class ConsumerTest extends TestCase
         $queue->expects(self::once())->method('pop')->willThrowException(new \RuntimeException('test error'));
         $consumer = new Consumer('default', $queue);
         $consumer->consume();
-        $loop->delay(0.03, $consumer->stop(...));
-        $loop->run();
+        Loop::scheduler()->delay(0.03, $consumer->stop(...));
+        Loop::get()->run();
         self::assertSame(0, $consumer->getStats()['processed']);
+    }
+
+    #[RunInSeparateProcess]
+    public function testRunOverNativeFiberStopsImmediatelyOnAbortSignal(): void
+    {
+        Loop::reset();
+        $queue = $this->createMock(RedisQueue::class);
+        $queue->method('stats')->willReturn(['mode' => 'streams', 'queue' => 'default', 'stream' => 'stream:test', 'group' => 'group:test']);
+        $queue->method('cleanupStaleConsumers')->willReturn(['removed' => 0, 'kept' => 0, 'reclaimed_pending' => 0]);
+        $queue->method('claimStalePending')->willReturn([]);
+
+        class_exists(Consumer::class);
+        $handler = new class implements HandlerInterface {
+            public function handle(array $data): void {}
+        };
+        Config::set('queue.handlers', ['ok' => $handler::class]);
+
+        $fresh = ['id' => 'fiber-job-1', 'job' => 'ok'];
+        $queue->expects(self::once())->method('ack')->with($fresh)->willReturn(true);
+
+        $abort = new AbortController();
+        $pops = 0;
+        $queue->expects(self::exactly(2))->method('pop')->willReturnCallback(function (int $timeout, ?AbortSignal $signal) use ($fresh, $abort, &$pops): ?array {
+            if (++$pops === 1) {
+                return $fresh;
+            }
+            $abort->abort('SIGTERM');
+            return null;
+        });
+
+        $consumer = new Consumer('default', $queue);
+        Async::run(static function () use ($consumer, $abort): void {
+            $consumer->run($abort->signal);
+        });
+
+        self::assertSame(1, $consumer->getStats()['processed']);
+        self::assertSame(0, $consumer->getStats()['failed']);
     }
 }
