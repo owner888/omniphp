@@ -30,6 +30,7 @@ class QueryBuilder
     private array $where = [];
     private array $bindings = [];
     private array $orderBy = [];
+    private array $orderByBindings = [];
     private array $groupBy = [];
     private array $having = [];
     private array $havingBindings = [];
@@ -86,9 +87,19 @@ class QueryBuilder
      *       ->select('orders.*')
      *       ->select('users.id', 'books.title as book_title')   ← alias 形式
      */
-    public function select(string ...$columns): self
+    public function select(array|string ...$columns): self
     {
-        $this->select = array_map(fn($col) => $this->escapeColumnExpr($col), $columns);
+        $flat = [];
+        foreach ($columns as $col) {
+            if (is_array($col)) {
+                foreach ($col as $c) {
+                    $flat[] = (string) $c;
+                }
+            } else {
+                $flat[] = $col;
+            }
+        }
+        $this->select = $flat === [] ? ['*'] : array_map(fn($c) => $this->escapeColumnExpr($c), $flat);
         $this->selectBindings = [];
         return $this;
     }
@@ -96,13 +107,19 @@ class QueryBuilder
     /**
      * 追加查询列（移植自 Laravel Query\Builder::addSelect）
      */
-    public function addSelect(string ...$columns): self
+    public function addSelect(array|string ...$columns): self
     {
         if ($this->select === ['*']) {
             $this->select = [];
         }
         foreach ($columns as $col) {
-            $this->select[] = $this->escapeColumnExpr($col);
+            if (is_array($col)) {
+                foreach ($col as $c) {
+                    $this->select[] = $this->escapeColumnExpr((string) $c);
+                }
+            } else {
+                $this->select[] = $this->escapeColumnExpr($col);
+            }
         }
         return $this;
     }
@@ -205,27 +222,37 @@ class QueryBuilder
      *         ->select('orders.*', 'users.username')
      *         ->get();
      */
-    public function join(string $table, string $col1, string $operator, string $col2): self
+    public function join(string $table, string $first, ?string $operator = null, ?string $second = null, string $type = 'inner', bool $where = false): self
     {
-        return $this->addJoin('INNER JOIN', $table, $col1, $operator, $col2);
+        if ($second === null) {
+            $second = $operator ?? '';
+            $operator = '=';
+        }
+        $joinType = match (strtolower($type)) {
+            'left'  => 'LEFT JOIN',
+            'right' => 'RIGHT JOIN',
+            'cross' => 'CROSS JOIN',
+            default => 'INNER JOIN',
+        };
+        return $this->addJoin($joinType, $table, $first, (string) $operator, $second);
     }
-    
+
     /**
      * LEFT JOIN
      * 
      * 用法: ->leftJoin('books', 'users.id', '=', 'books.user_id')
      */
-    public function leftJoin(string $table, string $col1, string $operator, string $col2): self
+    public function leftJoin(string $table, string $first, ?string $operator = null, ?string $second = null): self
     {
-        return $this->addJoin('LEFT JOIN', $table, $col1, $operator, $col2);
+        return $this->join($table, $first, $operator, $second, 'left');
     }
-    
+
     /**
      * RIGHT JOIN（SQLite 不支持，自动转为 LEFT JOIN 反转）
      */
-    public function rightJoin(string $table, string $col1, string $operator, string $col2): self
+    public function rightJoin(string $table, string $first, ?string $operator = null, ?string $second = null): self
     {
-        return $this->addJoin('RIGHT JOIN', $table, $col1, $operator, $col2);
+        return $this->join($table, $first, $operator, $second, 'right');
     }
     
     /**
@@ -304,15 +331,17 @@ class QueryBuilder
      *              ->orWhere('key', 'LIKE', '%test%');
      *         })                                    // → AND (name LIKE ? OR key LIKE ?)
      */
-    public function where(string|array|\Closure $column, mixed $operator = null, mixed $value = null): self
+    public function where(string|array|\Closure $column, mixed $operator = null, mixed $value = null, string $boolean = 'and'): self
     {
-        // 用法5: Closure 分组条件 → AND (...)
+        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+
+        // 用法5: Closure 分组条件 → AND/OR (...)
         if ($column instanceof \Closure) {
-            $sub = new self($this->pdo, $this->table);
+            $sub = new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table)));
             $column($sub);
             if (!empty($sub->where)) {
                 $this->where[] = [
-                    'type' => 'AND',
+                    'type' => $type,
                     'nested' => $sub->where,
                 ];
             }
@@ -323,9 +352,9 @@ class QueryBuilder
         if (is_array($column) && isset($column[0]) && is_array($column[0])) {
             foreach ($column as $condition) {
                 if (count($condition) === 2) {
-                    $this->where($condition[0], $condition[1]);
-                } elseif (count($condition) === 3) {
-                    $this->where($condition[0], $condition[1], $condition[2]);
+                    $this->where($condition[0], '=', $condition[1], $boolean);
+                } elseif (count($condition) >= 3) {
+                    $this->where($condition[0], $condition[1], $condition[2], $boolean);
                 }
             }
             return $this;
@@ -334,45 +363,56 @@ class QueryBuilder
         // 用法4: 关联数组 ['name' => 'test', 'status' => 1]
         if (is_array($column)) {
             foreach ($column as $key => $val) {
-                $this->where($key, $val);
+                $this->where((string) $key, '=', $val, $boolean);
             }
             return $this;
         }
         
         // 用法1/2: 字符串列名
-        if ($value === null) {
+        if ($value === null && func_num_args() === 2) {
+            $value = $operator;
+            $operator = '=';
+        } elseif ($value === null && !in_array(strtoupper((string) $operator), ['=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE', 'IS', 'IS NOT'], true)) {
             $value = $operator;
             $operator = '=';
         }
+
+        // Laravel 兼容：value 为子查询 QueryBuilder / Closure 时自动展开为 col op (SELECT ...)
+        if ($value instanceof QueryBuilder || $value instanceof \Closure) {
+            $sub = $this->resolveSubQuery($value);
+            $op = $this->validateOperator((string) $operator);
+            $this->where[] = [
+                'type' => $type,
+                'raw' => true,
+                'expression' => $this->escapeColumn($column) . " {$op} ({$sub['sql']})",
+                'bindings' => $sub['bindings'],
+            ];
+            return $this;
+        }
+
+        if ($value === null) {
+            return $this->whereNull($column, $boolean, in_array((string) $operator, ['!=', '<>'], true));
+        }
         
         $this->where[] = [
-            'type' => 'AND',
+            'type' => $type,
             'column' => $this->escapeColumn($column),
-            'operator' => $this->validateOperator($operator),
-            'value' => $value
+            'operator' => $this->validateOperator((string) $operator),
+            'value' => $value,
         ];
         
         return $this;
     }
     
     /**
-     * OR WHERE 条件
+     * OR WHERE 条件（对齐 Laravel Query\Builder::orWhere）
      */
-    public function orWhere(string $column, mixed $operator, mixed $value = null): self
+    public function orWhere(string|array|\Closure $column, mixed $operator = null, mixed $value = null): self
     {
-        if ($value === null) {
-            $value = $operator;
-            $operator = '=';
+        if (func_num_args() === 2) {
+            return $this->where($column, '=', $operator, 'or');
         }
-        
-        $this->where[] = [
-            'type' => 'OR',
-            'column' => $this->escapeColumn($column),
-            'operator' => $this->validateOperator($operator),
-            'value' => $value
-        ];
-        
-        return $this;
+        return $this->where($column, $operator, $value, 'or');
     }
     
     /**
@@ -429,35 +469,39 @@ class QueryBuilder
     }
     
     /**
-     * WHERE NULL
+     * WHERE NULL（对齐 Laravel Query\Builder::whereNull）
      */
-    public function whereNull(string $column): self
+    public function whereNull(string|array $columns, string $boolean = 'and', bool $not = false): self
     {
-        return $this->addNullCondition($column, 'AND', false);
+        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+        foreach ((array) $columns as $column) {
+            $this->addNullCondition((string) $column, $type, $not);
+        }
+        return $this;
     }
 
     /**
-     * OR WHERE NULL
+     * OR WHERE NULL（对齐 Laravel Query\Builder::orWhereNull）
      */
-    public function orWhereNull(string $column): self
+    public function orWhereNull(string|array $columns): self
     {
-        return $this->addNullCondition($column, 'OR', false);
+        return $this->whereNull($columns, 'or', false);
     }
 
     /**
-     * WHERE NOT NULL
+     * WHERE NOT NULL（对齐 Laravel Query\Builder::whereNotNull）
      */
-    public function whereNotNull(string $column): self
+    public function whereNotNull(string|array $columns, string $boolean = 'and'): self
     {
-        return $this->addNullCondition($column, 'AND', true);
+        return $this->whereNull($columns, $boolean, true);
     }
 
     /**
-     * OR WHERE NOT NULL
+     * OR WHERE NOT NULL（对齐 Laravel Query\Builder::orWhereNotNull）
      */
-    public function orWhereNotNull(string $column): self
+    public function orWhereNotNull(string|array $columns): self
     {
-        return $this->addNullCondition($column, 'OR', true);
+        return $this->whereNull($columns, 'or', true);
     }
 
     private function addNullCondition(string $column, string $type, bool $not): self
@@ -478,12 +522,12 @@ class QueryBuilder
      * 用法: ->whereRaw('YEAR(created_at) = ?', [2026])
      *       ->whereRaw('balance > price * 1.1')
      */
-    public function whereRaw(string $expression, array $bindings = []): self
+    public function whereRaw(string $sql, array $bindings = [], string $boolean = 'and'): self
     {
         $this->where[] = [
-            'type' => 'AND',
+            'type' => strtoupper($boolean) === 'OR' ? 'OR' : 'AND',
             'raw' => true,
-            'expression' => $expression,
+            'expression' => $sql,
             'bindings' => $bindings,
         ];
         
@@ -495,14 +539,7 @@ class QueryBuilder
      */
     public function orWhereRaw(string $sql, array $bindings = []): self
     {
-        $this->where[] = [
-            'type' => 'OR',
-            'raw' => true,
-            'expression' => $sql,
-            'bindings' => $bindings,
-        ];
-
-        return $this;
+        return $this->whereRaw($sql, $bindings, 'or');
     }
 
     /**
@@ -605,76 +642,98 @@ class QueryBuilder
     }
     
     /**
-     * WHERE BETWEEN
-     * 
-     * 用法: ->whereBetween('created_at', '2026-01-01', '2026-12-31')
+     * WHERE BETWEEN（对齐 Laravel Query\Builder::whereBetween）
+     *
+     * 用法: ->whereBetween('created_at', ['2026-01-01', '2026-12-31'])
      */
-    public function whereBetween(string $column, mixed $min, mixed $max): self
+    public function whereBetween(string $column, iterable $values, string $boolean = 'and', bool $not = false): self
     {
+        $pair = array_values(is_array($values) ? $values : iterator_to_array($values));
+        if (count($pair) < 2) {
+            throw new \InvalidArgumentException('whereBetween requires an iterable with at least 2 values.');
+        }
+
         $this->where[] = [
-            'type' => 'AND',
+            'type' => strtoupper($boolean) === 'OR' ? 'OR' : 'AND',
             'column' => $this->escapeColumn($column),
-            'operator' => 'BETWEEN',
-            'value' => [$min, $max],
+            'operator' => $not ? 'NOT BETWEEN' : 'BETWEEN',
+            'value' => [$pair[0], $pair[1]],
         ];
-        
+
         return $this;
     }
-    
+
     /**
-     * WHERE NOT BETWEEN
+     * OR WHERE BETWEEN（对齐 Laravel Query\Builder::orWhereBetween）
      */
-    public function whereNotBetween(string $column, mixed $min, mixed $max): self
+    public function orWhereBetween(string $column, iterable $values): self
     {
-        $this->where[] = [
-            'type' => 'AND',
-            'column' => $this->escapeColumn($column),
-            'operator' => 'NOT BETWEEN',
-            'value' => [$min, $max],
-        ];
-        
-        return $this;
+        return $this->whereBetween($column, $values, 'or', false);
     }
-    
+
     /**
-     * WHERE EXISTS (子查询)
-     * 
+     * WHERE NOT BETWEEN（对齐 Laravel Query\Builder::whereNotBetween）
+     */
+    public function whereNotBetween(string $column, iterable $values, string $boolean = 'and'): self
+    {
+        return $this->whereBetween($column, $values, $boolean, true);
+    }
+
+    /**
+     * OR WHERE NOT BETWEEN（对齐 Laravel Query\Builder::orWhereNotBetween）
+     */
+    public function orWhereNotBetween(string $column, iterable $values): self
+    {
+        return $this->whereBetween($column, $values, 'or', true);
+    }
+
+    /**
+     * WHERE EXISTS (子查询)（对齐 Laravel Query\Builder::whereExists）
+     *
      * 用法: DB::table('users')->whereExists(function($query) {
      *           return DB::table('orders')->whereRaw('orders.user_id = users.id');
      *       })->get();
-     * 
+     *
      * 或传入 QueryBuilder:
      *       ->whereExists(DB::table('orders')->whereRaw('orders.user_id = users.id'))
      */
-    public function whereExists(callable|QueryBuilder $subQuery): self
+    public function whereExists(callable|QueryBuilder $callback, string $boolean = 'and', bool $not = false): self
     {
-        $sub = $this->resolveSubQuery($subQuery);
-        
+        $sub = $this->resolveSubQuery($callback);
+        $prefix = $not ? 'NOT EXISTS' : 'EXISTS';
+
         $this->where[] = [
-            'type' => 'AND',
+            'type' => strtoupper($boolean) === 'OR' ? 'OR' : 'AND',
             'raw' => true,
-            'expression' => "EXISTS ({$sub['sql']})",
+            'expression' => "{$prefix} ({$sub['sql']})",
             'bindings' => $sub['bindings'],
         ];
-        
+
         return $this;
     }
-    
+
     /**
-     * WHERE NOT EXISTS (子查询)
+     * OR WHERE EXISTS（对齐 Laravel Query\Builder::orWhereExists）
      */
-    public function whereNotExists(callable|QueryBuilder $subQuery): self
+    public function orWhereExists(callable|QueryBuilder $callback, bool $not = false): self
     {
-        $sub = $this->resolveSubQuery($subQuery);
-        
-        $this->where[] = [
-            'type' => 'AND',
-            'raw' => true,
-            'expression' => "NOT EXISTS ({$sub['sql']})",
-            'bindings' => $sub['bindings'],
-        ];
-        
-        return $this;
+        return $this->whereExists($callback, 'or', $not);
+    }
+
+    /**
+     * WHERE NOT EXISTS (子查询)（对齐 Laravel Query\Builder::whereNotExists）
+     */
+    public function whereNotExists(callable|QueryBuilder $callback, string $boolean = 'and'): self
+    {
+        return $this->whereExists($callback, $boolean, true);
+    }
+
+    /**
+     * OR WHERE NOT EXISTS（对齐 Laravel Query\Builder::orWhereNotExists）
+     */
+    public function orWhereNotExists(callable|QueryBuilder $callback): self
+    {
+        return $this->whereExists($callback, 'or', true);
     }
     
     /**
@@ -738,7 +797,7 @@ class QueryBuilder
     }
     
     /**
-     * SELECT 子查询（作为列）
+     * SELECT 子查询（作为列）（对齐 Laravel Query\Builder::selectSub）
      * 
      * 用法: DB::table('users')->selectSub(
      *           DB::table('orders')->selectRaw('COUNT(*)')->whereRaw('orders.user_id = users.id'),
@@ -746,23 +805,26 @@ class QueryBuilder
      *       )->get();
      * 结果: SELECT *, (SELECT COUNT(*) FROM orders WHERE orders.user_id = users.id) AS order_count FROM users
      */
-    public function selectSub(callable|QueryBuilder $subQuery, string $alias): self
+    public function selectSub(callable|QueryBuilder|string $query, string $as): self
     {
-        $sub = $this->resolveSubQuery($subQuery);
-        
+        if (is_string($query)) {
+            $sub = ['sql' => $query, 'bindings' => []];
+        } else {
+            $sub = $this->resolveSubQuery($query);
+        }
+
         // 如果 select 还是默认的 ['*']，保留它；否则追加
-        $subSelect = "({$sub['sql']}) AS " . $this->escapeId($alias);
-        
+        $subSelect = "({$sub['sql']}) AS " . $this->escapeId($as);
+
         if ($this->select === ['*']) {
             $this->select = ['*', $subSelect];
         } else {
             $this->select[] = $subSelect;
         }
-        
+
         // 子查询的 bindings 需要在最前面（SELECT 部分先于 WHERE 绑定）
-        // 但 PDO 是按顺序的，所以需要前置
-        $this->bindings = array_merge($sub['bindings'], $this->bindings);
-        
+        $this->selectBindings = array_merge($this->selectBindings, $sub['bindings']);
+
         return $this;
     }
     
@@ -789,38 +851,51 @@ class QueryBuilder
     }
     
     /**
-     * GROUP BY
+     * GROUP BY（对齐 Laravel Query\Builder::groupBy）
      * 
-     * 用法: ->groupBy('status') 或 ->groupBy('year', 'month')
+     * 用法: ->groupBy('status') 或 ->groupBy('year', 'month') 或 ->groupBy(['year', 'month'])
      */
-    public function groupBy(string ...$columns): self
+    public function groupBy(array|string ...$groups): self
     {
-        foreach ($columns as $col) {
-            $this->groupBy[] = $this->escapeColumn($col);
+        foreach ($groups as $group) {
+            foreach ((array) $group as $col) {
+                $this->groupBy[] = $this->escapeColumn((string) $col);
+            }
         }
         return $this;
     }
     
     /**
-     * HAVING 条件（配合 GROUP BY 使用）
+     * HAVING 条件（对齐 Laravel Query\Builder::having）
      * 
-     * 用法: ->having('count', '>', 5)
+     * 用法: ->having('count', '>', 5) 或 ->having('count', 5)
      */
-    public function having(string $column, mixed $operator, mixed $value = null): self
+    public function having(string $column, mixed $operator = null, mixed $value = null, string $boolean = 'and'): self
     {
-        if ($value === null) {
+        if (func_num_args() === 2 || ($value === null && !in_array(strtoupper((string) $operator), ['=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE'], true))) {
             $value = $operator;
             $operator = '=';
         }
         
         $this->having[] = [
-            'type' => 'AND',
+            'type' => strtoupper($boolean) === 'OR' ? 'OR' : 'AND',
             'column' => $this->escapeColumn($column),
-            'operator' => $this->validateOperator($operator),
+            'operator' => $this->validateOperator((string) $operator),
             'value' => $value,
         ];
         
         return $this;
+    }
+
+    /**
+     * OR HAVING 条件（对齐 Laravel Query\Builder::orHaving）
+     */
+    public function orHaving(string $column, mixed $operator = null, mixed $value = null): self
+    {
+        if (func_num_args() === 2) {
+            return $this->having($column, '=', $operator, 'or');
+        }
+        return $this->having($column, $operator, $value, 'or');
     }
 
     /**
@@ -847,9 +922,9 @@ class QueryBuilder
     }
     
     /**
-     * 排序（支持 table.column 格式）
+     * 排序（支持 table.column 格式）（对齐 Laravel Query\Builder::orderBy）
      */
-    public function orderBy(string $column, string $direction = 'ASC'): self
+    public function orderBy(string $column, string $direction = 'asc'): self
     {
         // 验证排序方向，防止注入
         $direction = strtoupper($direction);
@@ -862,24 +937,31 @@ class QueryBuilder
     }
 
     /**
-     * 原始 ORDER BY 表达式（对齐 Laravel orderByRaw）。
+     * 原始 ORDER BY 表达式（对齐 Laravel Query\Builder::orderByRaw）。
      *
-     * ⚠️ 表达式直接拼入 SQL **不转义** —— 只传可信常量表达式（如 'RAND()' / 'FIELD(id,1,2)'），
-     *    禁止拼接用户输入，否则 SQL 注入。
+     * ⚠️ 表达式直接拼入 SQL **不转义** —— 只传可信常量表达式（如 'RAND()' / 'FIELD(id,?,?)'），
+     *    禁止拼接用户输入，动态值请通过 $bindings 绑定。
      */
-    public function orderByRaw(string $expression): self
+    public function orderByRaw(string $sql, array $bindings = []): self
     {
-        $this->orderBy[] = [$expression, ''];   // 空 direction → buildOrderBySql 只输出表达式本身
+        $this->orderBy[] = [$sql, ''];   // 空 direction → buildOrderBySql 只输出表达式本身
+        if ($bindings !== []) {
+            $this->orderByBindings = array_merge($this->orderByBindings, array_values($bindings));
+        }
         return $this;
     }
 
     /**
-     * 随机排序（对齐 Laravel inRandomOrder）。MySQL→RAND()，SQLite→RANDOM()。
+     * 随机排序（对齐 Laravel Query\Builder::inRandomOrder）。MySQL→RAND()，SQLite/PostgreSQL→RANDOM()。
      */
-    public function inRandomOrder(): self
+    public function inRandomOrder(string|int $seed = ''): self
     {
         $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        return $this->orderByRaw($driver === 'mysql' ? 'RAND()' : 'RANDOM()');
+        if ($driver === 'mysql') {
+            $expr = ($seed !== '' && is_numeric($seed)) ? 'RAND(' . (int) $seed . ')' : 'RAND()';
+            return $this->orderByRaw($expr);
+        }
+        return $this->orderByRaw('RANDOM()');
     }
 
     /**
@@ -901,11 +983,11 @@ class QueryBuilder
     }
 
     /**
-     * 限制数量
+     * 限制数量（对齐 Laravel Query\Builder::limit）
      */
-    public function limit(int $limit): self
+    public function limit(?int $value): self
     {
-        $this->limit = $limit;
+        $this->limit = $value;
         return $this;
     }
 
@@ -918,11 +1000,11 @@ class QueryBuilder
     }
 
     /**
-     * 偏移量
+     * 偏移量（对齐 Laravel Query\Builder::offset）
      */
-    public function offset(int $offset): self
+    public function offset(int $value): self
     {
-        $this->offset = $offset;
+        $this->offset = $value;
         return $this;
     }
 
@@ -939,7 +1021,7 @@ class QueryBuilder
      */
     public function latest(string $column = 'created_at'): self
     {
-        return $this->orderBy($column, 'DESC');
+        return $this->orderBy($column, 'desc');
     }
 
     /**
@@ -947,7 +1029,7 @@ class QueryBuilder
      */
     public function oldest(string $column = 'created_at'): self
     {
-        return $this->orderBy($column, 'ASC');
+        return $this->orderBy($column, 'asc');
     }
 
     /**
@@ -956,6 +1038,7 @@ class QueryBuilder
     public function reorder(?string $column = null, string $direction = 'asc'): self
     {
         $this->orderBy = [];
+        $this->orderByBindings = [];
         if ($column !== null) {
             return $this->orderBy($column, $direction);
         }
@@ -1019,10 +1102,15 @@ class QueryBuilder
     }
     
     /**
-     * 获取所有结果
+     * 获取所有结果（对齐 Laravel Query\Builder::get）
      */
-    public function get(): array
+    public function get(array|string $columns = ['*']): array
     {
+        $cols = is_array($columns) ? $columns : [$columns];
+        if ($cols !== ['*'] && $this->select === ['*']) {
+            $this->select($cols);
+        }
+
         return $this->executeQuery(function() {
             $sql = $this->buildSelectSql();
             $this->lastExecutedSql = $sql;
@@ -1033,21 +1121,21 @@ class QueryBuilder
     }
     
     /**
-     * 获取第一条结果
+     * 获取第一条结果（对齐 Laravel Query\Builder::first）
      */
-    public function first(): ?array
+    public function first(array|string $columns = ['*']): ?array
     {
         $this->limit(1);
-        $results = $this->get();
+        $results = $this->get($columns);
         return $results[0] ?? null;
     }
     
     /**
-     * 根据 ID 查找
+     * 根据 ID 查找（对齐 Laravel Query\Builder::find）
      */
-    public function find(int|string $id): ?array
+    public function find(int|string $id, array|string $columns = ['*']): ?array
     {
-        return $this->where('id', $id)->first();
+        return $this->where('id', '=', $id)->first($columns);
     }
     
     /**
@@ -1060,15 +1148,15 @@ class QueryBuilder
     }
     
     /**
-     * 计数
+     * 计数（对齐 Laravel Query\Builder::count）
      * 
      * 支持 DISTINCT：
      *   DB::table('users')->count()                              → SELECT COUNT(*) ...
      *   DB::table('logs')->distinct()->select('user_id')->count() → SELECT COUNT(DISTINCT "user_id") ...
      */
-    public function count(): int
+    public function count(string $columns = '*'): int
     {
-        return $this->executeQuery(function() {
+        return $this->executeQuery(function() use ($columns) {
             // 如果设置了 DISTINCT 且指定了具体列（非 *），使用 COUNT(DISTINCT col)
             if ($this->distinct && $this->select !== ['*'] && count($this->select) === 1) {
                 $col = $this->select[0];
@@ -1089,6 +1177,9 @@ class QueryBuilder
                 $stmt->execute($allBindings);
                 $result = $stmt->fetch();
                 return (int) $result['count'];
+            } elseif ($columns !== '*') {
+                $escaped = $this->escapeColumn($columns);
+                $countExpr = $this->distinct ? "COUNT(DISTINCT {$escaped})" : "COUNT({$escaped})";
             } else {
                 $countExpr = "COUNT(*)";
             }
@@ -1208,46 +1299,51 @@ class QueryBuilder
     }
     
     /**
-     * 分页查询
+     * 分页查询（对齐 Laravel Query\Builder::paginate）
      * 
-     * 用法: DB::table('users')->where('status', 1)->paginate(1, 15)
-     * 返回: ['data' => [...], 'total' => 100, 'page' => 1, 'page_size' => 15, 'total_pages' => 7]
+     * 用法: DB::table('users')->where('status', 1)->paginate(15, ['*'], 'page', 1)
+     * 返回: ['data' => [...], 'total' => 100, 'per_page' => 15, 'current_page' => 1, 'last_page' => 7,
+     *        'page' => 1, 'page_size' => 15, 'total_pages' => 7]
      */
-    public function paginate(int $page = 1, int $pageSize = 15): array
+    public function paginate(?int $perPage = 15, array|string $columns = ['*'], string $pageName = 'page', ?int $page = null): array
     {
-        $page = max(1, $page);
+        $perPage = max(1, $perPage ?? 15);
+        $page = max(1, $page ?? 1);
         
-        // 计算总数（需要克隆 where 条件，不能被后续 limit/offset 污染）
+        // 计算总数（需要保留 where 条件，不能被后续 limit/offset 污染）
         $total = $this->count();
         
         // 重置 bindings（count 已经消费了 bindings）
         $this->bindings = [];
         
-        $totalPages = max(1, (int) ceil($total / $pageSize));
+        $lastPage = max(1, (int) ceil($total / $perPage));
         
-        $this->limit($pageSize)->offset(($page - 1) * $pageSize);
-        $data = $this->get();
+        $this->limit($perPage)->offset(($page - 1) * $perPage);
+        $data = $this->get($columns);
         
         return [
-            'data'        => $data,
-            'total'       => $total,
-            'page'        => $page,
-            'page_size'   => $pageSize,
-            'total_pages' => $totalPages,
+            'data'         => $data,
+            'total'        => $total,
+            'per_page'     => $perPage,
+            'current_page' => $page,
+            'last_page'    => $lastPage,
+            'page'         => $page,
+            'page_size'    => $perPage,
+            'total_pages'  => $lastPage,
         ];
     }
     
     /**
-     * 分块处理（适合大数据量，每次只加载一批到内存）
+     * 分块处理（对齐 Laravel Query\Builder::chunk）
      * 
-     * 用法: DB::table('logs')->where('date', '>', '2026-01-01')->chunk(1000, function($rows) {
+     * 用法: DB::table('logs')->where('date', '>', '2026-01-01')->chunk(1000, function($rows, $page) {
      *           foreach ($rows as $row) { // 处理每条记录 }
      *       });
      * 
-     * @param int $size 每批数量
-     * @param callable $callback 回调函数，接收当前批次数据。返回 false 停止遍历
+     * @param int $count 每批数量
+     * @param callable $callback 回调函数，接收当前批次数据（及可选页码）。返回 false 停止遍历
      */
-    public function chunk(int $size, callable $callback): bool
+    public function chunk(int $count, callable $callback): bool
     {
         $page = 1;
         
@@ -1260,37 +1356,40 @@ class QueryBuilder
             $this->where = $clonedWhere;
             $this->joins = $clonedJoins;
             
-            $this->limit($size)->offset(($page - 1) * $size);
+            $this->limit($count)->offset(($page - 1) * $count);
             $results = $this->get();
             
-            $count = count($results);
+            $countResults = count($results);
             
-            if ($count === 0) {
+            if ($countResults === 0) {
                 break;
             }
             
-            if ($callback($results) === false) {
+            if ($callback($results, $page) === false) {
                 return false;
             }
             
             $page++;
-        } while ($count === $size);
+        } while ($countResults === $count);
         
         return true;
     }
     
     /**
-     * 按主键 ID 分块（避免 OFFSET 大了变慢的问题）
+     * 按主键 ID 分块（对齐 Laravel Query\Builder::chunkById）
      * 
-     * 用法: DB::table('users')->chunkById(1000, function($rows) {
+     * 用法: DB::table('users')->chunkById(1000, function($rows, $page) {
      *           foreach ($rows as $row) { // 处理每条记录 }
      *       });
      * 
-     * 原理: WHERE id > 上一批最后ID LIMIT size（比 OFFSET 快很多）
+     * 原理: WHERE id > 上一批最后ID LIMIT count（比 OFFSET 快很多）
      */
-    public function chunkById(int $size, callable $callback, string $column = 'id'): bool
+    public function chunkById(int $count, callable $callback, ?string $column = null, ?string $alias = null): bool
     {
+        $column ??= 'id';
+        $alias ??= $column;
         $lastId = 0;
+        $page = 1;
         
         do {
             // 重置 bindings
@@ -1303,28 +1402,29 @@ class QueryBuilder
             
             // 添加 ID 条件
             $this->where($column, '>', $lastId);
-            $this->orderBy($column, 'ASC');
-            $this->limit($size);
+            $this->orderBy($column, 'asc');
+            $this->limit($count);
             $this->offset = null;
             
             $results = $this->get();
-            $count = count($results);
+            $countResults = count($results);
             
-            if ($count === 0) {
+            if ($countResults === 0) {
                 break;
             }
             
-            if ($callback($results) === false) {
+            if ($callback($results, $page) === false) {
                 return false;
             }
             
             // 记录最后一条的 ID
-            $lastId = $results[$count - 1][$column];
+            $lastId = $results[$countResults - 1][$alias];
             
             // 移除本轮添加的 where 和 orderBy（保留原始条件）
             array_pop($this->where);
             array_pop($this->orderBy);
-        } while ($count === $size);
+            $page++;
+        } while ($countResults === $count);
         
         return true;
     }
@@ -1395,19 +1495,19 @@ class QueryBuilder
     }
 
     /**
-     * 批量插入并忽略唯一键冲突（跨 MySQL / SQLite / PostgreSQL 方言）
+     * 批量插入并忽略唯一键冲突（对齐 Laravel Query\Builder::insertOrIgnore，跨 MySQL / SQLite / PostgreSQL 方言）
      *
-     * @param array<int, array<string, mixed>>|array<string, mixed> $rows 单行或二维行数组
+     * @param array<int, array<string, mixed>>|array<string, mixed> $values 单行或二维行数组
      * @param string|list<string> $conflictColumns PostgreSQL 可选冲突列（留空则 ON CONFLICT DO NOTHING）
      * @param int $batchSize 每批条数
      * @return int 实际插入行数
      */
-    public function insertOrIgnore(array $rows, string|array $conflictColumns = [], int $batchSize = 500): int
+    public function insertOrIgnore(array $values, string|array $conflictColumns = [], int $batchSize = 500): int
     {
-        if (empty($rows)) {
+        if (empty($values)) {
             return 0;
         }
-        $rows = array_is_list($rows) ? $rows : [$rows];
+        $rows = array_is_list($values) ? $values : [$values];
         $columns = array_keys($rows[0]);
         $conflictCols = is_array($conflictColumns)
             ? array_values(array_filter($conflictColumns, static fn ($c) => is_string($c) && $c !== ''))
@@ -1530,7 +1630,7 @@ class QueryBuilder
      * @return int 影响行数
      */
     /**
-     * 单行或批量 Upsert（跨 MySQL / SQLite / PostgreSQL 兼容）
+     * 单行或批量 Upsert（对齐 Laravel Query\Builder::upsert，跨 MySQL / SQLite / PostgreSQL 兼容）
      *
      * $update 支持混合写法：
      *   - 整数键列名：`'reason'` → 用本次新值覆盖（`VALUES(reason)` / `excluded.reason`）
@@ -1538,13 +1638,13 @@ class QueryBuilder
      *   - 关联键 + RawExpression：`['pts' => DB::raw('pts + ?', [1])]`
      *   - 关联键 + 标量常量：`['status' => 'active']`
      */
-    public function upsert(array $values, string|array $uniqueColumns, array $update = []): int
+    public function upsert(array $values, array|string $uniqueBy, ?array $update = null): int
     {
         if (empty($values)) {
             return 0;
         }
         $rows = array_is_list($values) ? $values : [$values];
-        return $this->upsertBatch($rows, $uniqueColumns, $update);
+        return $this->upsertBatch($rows, $uniqueBy, $update ?? []);
     }
 
     public function upsertBatch(array $rows, string|array $uniqueColumns, array $updateColumns = [], int $batchSize = 500): int
@@ -1696,40 +1796,41 @@ class QueryBuilder
     }
     
     /**
-     * 插入并返回 ID（PostgreSQL 使用原子 RETURNING "id"，避免跨 Fiber 序列竞态）
+     * 插入并返回 ID（对齐 Laravel Query\Builder::insertGetId，PostgreSQL 使用原子 RETURNING）
      */
-    public function insertGetId(array $data, string $idColumn = 'id'): string
+    public function insertGetId(array $values, ?string $sequence = null): string
     {
+        $idColumn = $sequence ?? 'id';
         if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
-            return (string) $this->executeQuery(function() use ($data, $idColumn): string {
-                $columns = implode(', ', array_map(fn($col) => $this->escapeId($col), array_keys($data)));
-                $placeholders = implode(', ', array_fill(0, count($data), '?'));
+            return (string) $this->executeQuery(function() use ($values, $idColumn): string {
+                $columns = implode(', ', array_map(fn($col) => $this->escapeId($col), array_keys($values)));
+                $placeholders = implode(', ', array_fill(0, count($values), '?'));
                 $escapedId = $this->escapeId($idColumn);
 
                 $sql = "INSERT INTO {$this->table} ({$columns}) VALUES ({$placeholders}) RETURNING {$escapedId}";
                 $this->lastExecutedSql = $sql;
 
                 $stmt = $this->pdo->prepare($sql);
-                $stmt->execute(array_values($data));
+                $stmt->execute(array_values($values));
                 $id = $stmt->fetchColumn();
                 return $id !== false && $id !== null ? (string) $id : (string) $this->pdo->lastInsertId();
             });
         }
 
-        $this->insert($data);
+        $this->insert($values);
         return (string) $this->pdo->lastInsertId();
     }
     
     /**
-     * 更新数据
+     * 更新数据（对齐 Laravel Query\Builder::update）
      */
-    public function update(array $data): int
+    public function update(array $values): int
     {
-        return $this->executeQuery(function() use ($data) {
+        return $this->executeQuery(function() use ($values) {
             $sets = [];
             $bindings = [];
             
-            foreach ($data as $column => $value) {
+            foreach ($values as $column => $value) {
                 // 转义列名防止注入；支持 DB::raw(...) 原始原子表达式
                 if ($value instanceof RawExpression) {
                     $sets[] = $this->escapeId($column) . ' = ' . $value->expression;
@@ -1777,10 +1878,14 @@ class QueryBuilder
     }
     
     /**
-     * 删除数据
+     * 删除数据（对齐 Laravel Query\Builder::delete）
      */
-    public function delete(): int
+    public function delete(int|string|null $id = null): int
     {
+        if ($id !== null) {
+            $this->where('id', '=', $id);
+        }
+
         return $this->executeQuery(function() {
             $sql = "DELETE FROM {$this->table}";
             $sql .= $this->buildWhereSql();
@@ -2012,7 +2117,11 @@ class QueryBuilder
         if (empty($this->orderBy)) {
             return '';
         }
-        
+
+        if ($this->orderByBindings !== []) {
+            $this->bindings = array_merge($this->bindings, $this->orderByBindings);
+        }
+
         // 空 direction（orderByRaw 写入的原始表达式）只输出表达式本身，不补方向
         $orders = array_map(
             fn($order) => trim((string)$order[1]) === '' ? $order[0] : "{$order[0]} {$order[1]}",

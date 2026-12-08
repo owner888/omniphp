@@ -321,10 +321,28 @@ final class AsyncPostgresTest extends TestCase
         self::assertSame(2, DB::table('omniphp_pg_test.articles')->whereIn('slug', ['batch-1', 'batch-2'])->count());
         DB::table('omniphp_pg_test.articles')->whereIn('slug', ['batch-1', 'batch-2'])->delete();
 
-        // Pagination, inRandomOrder (RANDOM()), and row locks (FOR UPDATE / FOR SHARE) inside transaction
-        $page = DB::table('omniphp_pg_test.articles')->orderBy('id', 'ASC')->paginate(1, 2);
+        // Pagination (Laravel: paginate($perPage, $columns, $pageName, $page)), inRandomOrder (RANDOM()), and row locks (FOR UPDATE / FOR SHARE) inside transaction
+        $page = DB::table('omniphp_pg_test.articles')->orderBy('id', 'asc')->paginate(2, ['id', 'slug'], 'page', 1);
         self::assertCount(2, $page['data']);
         self::assertSame(3, $page['total']);
+        self::assertSame(2, $page['per_page']);
+        self::assertSame(1, $page['current_page']);
+        self::assertSame(2, $page['last_page']);
+        self::assertArrayHasKey('slug', $page['data'][0]);
+        self::assertArrayNotHasKey('title', $page['data'][0]);
+
+        // Laravel find($id, $columns) & get($columns) & whereBetween($col, [$min, $max]) & delete($id)
+        $foundCols = DB::table('omniphp_pg_test.articles')->find($id1, ['id', 'slug']);
+        self::assertSame(['id', 'slug'], array_keys($foundCols));
+        $betweenRows = DB::table('omniphp_pg_test.articles')->whereBetween('views', [1, 1000])->get(['id', 'slug']);
+        self::assertNotEmpty($betweenRows);
+        $tmpId = (int) DB::table('omniphp_pg_test.articles')->insertGetId([
+            'slug' => 'tmp-delete-by-id',
+            'title' => 'Tmp',
+            'views' => 0,
+            'published' => false,
+        ]);
+        self::assertSame(1, DB::table('omniphp_pg_test.articles')->delete($tmpId));
 
         $random = DB::table('omniphp_pg_test.articles')->inRandomOrder()->limit(2)->get();
         self::assertCount(2, $random);

@@ -151,11 +151,11 @@ abstract class Model
     }
     
     /**
-     * 转换为 JSON
+     * 转换为 JSON（对齐 Laravel Model::toJson）
      */
-    public function toJson(): string
+    public function toJson(int $options = 0): string
     {
-        return json_encode($this->toArray(), JSON_UNESCAPED_UNICODE);
+        return (string) json_encode($this->toArray(), $options === 0 ? JSON_UNESCAPED_UNICODE : $options);
     }
     
     /**
@@ -168,22 +168,22 @@ abstract class Model
     }
     
     /**
-     * 查询所有记录
+     * 查询所有记录（对齐 Laravel Model::all）
      */
-    public static function all(): array
+    public static function all(array|string $columns = ['*']): array
     {
-        return static::query()->get();
+        return static::query()->get($columns);
     }
     
     /**
-     * 根据主键查询
+     * 根据主键查询（对齐 Laravel Model::find）
      */
-    public static function find(int|string $id): ?static
+    public static function find(int|string $id, array|string $columns = ['*']): ?static
     {
         $instance = new static();
         $data = static::query()
             ->where($instance->primaryKey, '=', $id)
-            ->first();
+            ->first($columns);
         
         if ($data) {
             $model = new static($data);
@@ -196,16 +196,20 @@ abstract class Model
     }
     
     /**
-     * 根据条件查询（支持多种格式，与 QueryBuilder 对齐）
+     * 根据条件查询（对齐 Laravel Builder::where）
      * 
      * 用法1: User::where('name', 'test')
      * 用法2: User::where('age', '>', 18)
      * 用法3: User::where([['status', 1], ['role', 'vip']])
      * 用法4: User::where(['status' => 1, 'role' => 'vip'])
+     * 用法5: User::where(fn($q) => $q->where('a', 1)->orWhere('b', 2))
      */
-    public static function where(string|array $column, mixed $operator = null, mixed $value = null): QueryBuilder
+    public static function where(string|array|\Closure $column, mixed $operator = null, mixed $value = null, string $boolean = 'and'): QueryBuilder
     {
-        return static::query()->where($column, $operator, $value);
+        if (func_num_args() === 2) {
+            return static::query()->where($column, '=', $operator, $boolean);
+        }
+        return static::query()->where($column, $operator, $value, $boolean);
     }
     
     /**
@@ -240,9 +244,9 @@ abstract class Model
     }
     
     /**
-     * 创建记录
+     * 创建记录（对齐 Laravel Model::create）
      */
-    public static function create(array $attributes): static
+    public static function create(array $attributes = []): static
     {
         $model = new static($attributes);
         $model->save();
@@ -250,19 +254,18 @@ abstract class Model
     }
     
     /**
-     * 查找或创建（存在则更新，不存在则新建）
+     * 查找或创建（对齐 Laravel Model::updateOrCreate）
      * 
      * 用法: User::updateOrCreate(
      *          ['email' => 'test@test.com'],           // 查找条件
      *          ['username' => 'test', 'status' => 1]   // 要更新/创建的数据
      *       )
      */
-    public static function updateOrCreate(array $conditions, array $values = []): static
+    public static function updateOrCreate(array $attributes, array $values = []): static
     {
-        $instance = new static();
         $query = static::query();
         
-        foreach ($conditions as $key => $val) {
+        foreach ($attributes as $key => $val) {
             $query->where($key, $val);
         }
         
@@ -276,17 +279,17 @@ abstract class Model
             return $model;
         } else {
             // 不存在 → 创建
-            return static::create(array_merge($conditions, $values));
+            return static::create(array_merge($attributes, $values));
         }
     }
     
     /**
-     * 查找，找不到则创建（不更新已有记录）
+     * 查找，找不到则创建（对齐 Laravel Model::firstOrCreate）
      */
-    public static function firstOrCreate(array $conditions, array $values = []): static
+    public static function firstOrCreate(array $attributes = [], array $values = []): static
     {
         $query = static::query();
-        foreach ($conditions as $key => $val) {
+        foreach ($attributes as $key => $val) {
             $query->where($key, $val);
         }
         
@@ -296,21 +299,17 @@ abstract class Model
             return static::fromArray($data);
         }
         
-        return static::create(array_merge($conditions, $values));
+        return static::create(array_merge($attributes, $values));
     }
     
     /**
-     * 分页查询
-     * 
-     * 用法: User::where('status', 1)->paginate(1, 15)
-     * 注意: 此方法需要在 QueryBuilder 上调用，Model 提供的是快捷入口
-     * 
-     * 用法: User::paginate(1, 15)
-     * 返回: ['data' => [User, User, ...], 'total' => 100, 'page' => 1, ...]
+     * 分页查询（对齐 Laravel Model::paginate()）
+     *
+     * 用法: User::paginate(15, ['*'], 'page', 1)
      */
-    public static function paginate(int $page = 1, int $pageSize = 15): array
+    public static function paginate(?int $perPage = 15, array|string $columns = ['*'], string $pageName = 'page', ?int $page = null): array
     {
-        $result = static::query()->paginate($page, $pageSize);
+        $result = static::query()->paginate($perPage, $columns, $pageName, $page);
         
         // 将 data 中的数组转为 Model 实例
         $result['data'] = array_map(fn($row) => static::fromArray($row), $result['data']);
@@ -431,11 +430,11 @@ abstract class Model
     }
     
     /**
-     * 根据主键查找，找不到抛异常
+     * 根据主键查找，找不到抛异常（对齐 Laravel Model::findOrFail）
      */
-    public static function findOrFail(int|string $id): static
+    public static function findOrFail(int|string $id, array|string $columns = ['*']): static
     {
-        $model = static::find($id);
+        $model = static::find($id, $columns);
         if (!$model) {
             $class = basename(str_replace('\\', '/', static::class));
             throw new \Exception("{$class} not found: {$id}");
@@ -504,21 +503,27 @@ abstract class Model
     }
     
     /**
-     * 检查是否有未保存的修改
+     * 检查是否有未保存的修改（对齐 Laravel Model::isDirty）
      * 
-     * 用法: $user->name = 'new'; $user->isDirty()       → true
-     *       $user->isDirty('name')                        → true
-     *       $user->isDirty('email')                       → false
+     * 用法: $user->name = 'new'; $user->isDirty()             → true
+     *       $user->isDirty('name')                            → true
+     *       $user->isDirty(['name', 'email'])                 → true
      */
-    public function isDirty(?string $key = null): bool
+    public function isDirty(array|string|null $attributes = null): bool
     {
         $dirty = $this->getDirty();
         
-        if ($key !== null) {
-            return array_key_exists($key, $dirty);
+        if ($attributes === null) {
+            return !empty($dirty);
+        }
+
+        foreach ((array) $attributes as $attr) {
+            if (array_key_exists((string) $attr, $dirty)) {
+                return true;
+            }
         }
         
-        return !empty($dirty);
+        return false;
     }
     
     /**
@@ -541,20 +546,20 @@ abstract class Model
     }
     
     /**
-     * 检查模型是否未被修改
+     * 检查模型是否未被修改（对齐 Laravel Model::isClean）
      */
-    public function isClean(?string $key = null): bool
+    public function isClean(array|string|null $attributes = null): bool
     {
-        return !$this->isDirty($key);
+        return !$this->isDirty($attributes);
     }
     
     /**
-     * 获取属性的原始值（修改前）
+     * 获取属性的原始值（修改前）（对齐 Laravel Model::getOriginal）
      */
-    public function getOriginal(?string $key = null): mixed
+    public function getOriginal(?string $key = null, mixed $default = null): mixed
     {
         if ($key !== null) {
-            return $this->original[$key] ?? null;
+            return array_key_exists($key, $this->original) ? $this->original[$key] : $default;
         }
         return $this->original;
     }

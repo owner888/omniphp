@@ -471,9 +471,9 @@ class DB
      * @param int $retries 连接丢失时的最大重试次数
      * @return mixed 闭包的返回值
      */
-    public static function transaction(callable $callback, int $retries = 1): mixed
+    public static function transaction(callable $callback, int $attempts = 1): mixed
     {
-        for ($attempt = 0; $attempt <= $retries; $attempt++) {
+        for ($attempt = 0; $attempt <= $attempts; $attempt++) {
             self::beginTransaction();
             
             try {
@@ -484,7 +484,7 @@ class DB
                 self::rollBack();
                 
                 // 连接丢失且还有重试次数 → 重连后重试整个事务
-                if ($attempt < $retries && self::isConnectionError($e)) {
+                if ($attempt < $attempts && self::isConnectionError($e)) {
                     Logger::warning("[DB] Transaction failed due to connection loss, retrying (attempt " . ($attempt + 1) . ")...");
                     self::reconnect();
                     continue;

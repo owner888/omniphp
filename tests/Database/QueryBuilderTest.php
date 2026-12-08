@@ -46,7 +46,7 @@ final class QueryBuilderTest extends TestCase
         $q = $this->table()
             ->whereIn('id', [1, 2, 3])
             ->whereNull('deleted_at')
-            ->whereBetween('score', 10, 20);
+            ->whereBetween('score', [10, 20]);
 
         $this->assertSame(
             'SELECT * FROM "users" WHERE "id" IN (?, ?, ?) AND "deleted_at" IS NULL AND "score" BETWEEN ? AND ?',
@@ -156,5 +156,35 @@ final class QueryBuilderTest extends TestCase
         $q->toSql();
 
         $this->assertSame([1], $q->getBindings());
+    }
+
+    public function testLaravelParameterSignaturesAndDefaults(): void
+    {
+        // select(array), addSelect(array), groupBy(array), orWhere(Closure), whereNull(array),
+        // orWhereBetween, whereNotBetween, orderByRaw with bindings, having/orHaving
+        $q = $this->table()
+            ->select(['id', 'name'])
+            ->addSelect(['email'])
+            ->whereNull(['deleted_at', 'archived_at'])
+            ->orWhere(function (QueryBuilder $sub) {
+                $sub->where('role', 'admin')->orWhereBetween('score', [80, 100]);
+            })
+            ->whereNotBetween('age', [0, 12])
+            ->groupBy(['role', 'status'])
+            ->having('score', '>', 10)
+            ->orHaving('score', 99)
+            ->orderByRaw('CASE WHEN status = ? THEN 0 ELSE 1 END', [1]);
+
+        $this->assertSame(
+            'SELECT "id", "name", "email" FROM "users"'
+            . ' WHERE "deleted_at" IS NULL AND "archived_at" IS NULL'
+            . ' OR ("role" = ? OR "score" BETWEEN ? AND ?)'
+            . ' AND "age" NOT BETWEEN ? AND ?'
+            . ' GROUP BY "role", "status"'
+            . ' HAVING "score" > ? OR "score" = ?'
+            . ' ORDER BY CASE WHEN status = ? THEN 0 ELSE 1 END',
+            $q->toSql()
+        );
+        $this->assertSame(['admin', 80, 100, 0, 12, 10, 99, 1], $q->getBindings());
     }
 }

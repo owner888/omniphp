@@ -675,16 +675,16 @@ class Blueprint
     }
     
     /**
-     * 自增主键
+     * 自增主键（对齐 Laravel Blueprint::id）
      */
-    public function id(string $name = 'id'): self
+    public function id(string $column = 'id'): self
     {
-        $this->primaryKey = $name;
+        $this->primaryKey = $column;
         // 对齐 Laravel id()(=bigIncrements)：MySQL BIGINT UNSIGNED。
         // ⚠️ SQLite 必须 INTEGER —— 只有 INTEGER PRIMARY KEY 才是 rowid 别名，AUTOINCREMENT 才生效。
         $driver = DB::connection()->getAttribute(\PDO::ATTR_DRIVER_NAME);
         $this->columns[] = [
-            'name' => DB::escapeIdentifier($name),
+            'name' => DB::escapeIdentifier($column),
             'type' => ($driver === 'mysql' || $driver === 'pgsql') ? 'BIGINT' : 'INTEGER',
             'unsigned' => $driver === 'mysql',
             'nullable' => false,
@@ -695,59 +695,83 @@ class Blueprint
     }
     
     /**
-     * 整数字段
+     * 整数字段（对齐 Laravel Blueprint::integer）
      */
-    public function integer(string $name): Column
+    public function integer(string $column, bool $autoIncrement = false, bool $unsigned = false): Column
     {
-        return $this->addColumn($name, 'INTEGER');
+        $col = $this->addColumn($column, 'INTEGER');
+        if ($autoIncrement) {
+            $col->definition['autoIncrement'] = true;
+            $col->definition['primary'] = true;
+        }
+        if ($unsigned) {
+            $col->unsigned();
+        }
+        return $col;
     }
     
     /**
-     * 小整数字段（MySQL TINYINT，SQLite 用 INTEGER）
+     * 小整数字段（对齐 Laravel Blueprint::tinyInteger）
      */
-    public function tinyInteger(string $name): Column
+    public function tinyInteger(string $column, bool $autoIncrement = false, bool $unsigned = false): Column
     {
-        return $this->addColumn($name, 'TINYINT');
+        $col = $this->addColumn($column, 'TINYINT');
+        if ($autoIncrement) {
+            $col->definition['autoIncrement'] = true;
+            $col->definition['primary'] = true;
+        }
+        if ($unsigned) {
+            $col->unsigned();
+        }
+        return $col;
     }
     
     /**
-     * 大整数字段
+     * 大整数字段（对齐 Laravel Blueprint::bigInteger）
      */
-    public function bigInteger(string $name): Column
+    public function bigInteger(string $column, bool $autoIncrement = false, bool $unsigned = false): Column
     {
-        return $this->addColumn($name, 'BIGINT');
+        $col = $this->addColumn($column, 'BIGINT');
+        if ($autoIncrement) {
+            $col->definition['autoIncrement'] = true;
+            $col->definition['primary'] = true;
+        }
+        if ($unsigned) {
+            $col->unsigned();
+        }
+        return $col;
     }
     
     /**
-     * 浮点字段
+     * 浮点字段（对齐 Laravel Blueprint::float）
      */
-    public function float(string $name): Column
+    public function float(string $column, int $precision = 53): Column
     {
-        return $this->addColumn($name, 'FLOAT');
+        return $this->addColumn($column, 'FLOAT');
     }
     
     /**
-     * 双精度浮点字段
+     * 双精度浮点字段（对齐 Laravel Blueprint::double）
      */
-    public function double(string $name): Column
+    public function double(string $column): Column
     {
-        return $this->addColumn($name, 'DOUBLE');
+        return $this->addColumn($column, 'DOUBLE');
     }
     
     /**
-     * 精确小数字段（适合金额等精确计算）
+     * 精确小数字段（对齐 Laravel Blueprint::decimal）
      * 
      * 用法: $table->decimal('price', 10, 2)  → DECIMAL(10,2)
      */
-    public function decimal(string $name, int $precision = 8, int $scale = 2): Column
+    public function decimal(string $column, int $total = 8, int $places = 2): Column
     {
-        return $this->addColumn($name, "DECIMAL({$precision},{$scale})");
+        return $this->addColumn($column, "DECIMAL({$total},{$places})");
     }
     
     /**
-     * JSON 字段（MySQL 5.7+ 原生 JSON，SQLite 用 TEXT 存储）
+     * JSON 字段（MySQL 5.7+ 原生 JSON，PostgreSQL JSONB，SQLite TEXT）
      */
-    public function json(string $name): Column
+    public function json(string $column): Column
     {
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
@@ -756,71 +780,70 @@ class Blueprint
             'pgsql' => 'JSONB',
             default => 'TEXT',
         };
-        return $this->addColumn($name, $type);
+        return $this->addColumn($column, $type);
     }
     
     /**
-     * 字符串字段
+     * 字符串字段（对齐 Laravel Blueprint::string）
      */
-    public function string(string $name, int $length = 255): Column
+    public function string(string $column, ?int $length = null): Column
     {
-        return $this->addColumn($name, "VARCHAR({$length})");
+        $len = $length ?? 255;
+        return $this->addColumn($column, "VARCHAR({$len})");
     }
     
     /**
      * 文本字段
      */
-    public function text(string $name): Column
+    public function text(string $column): Column
     {
-        return $this->addColumn($name, 'TEXT');
+        return $this->addColumn($column, 'TEXT');
     }
     
     /**
      * 布尔字段
      */
-    public function boolean(string $name): Column
+    public function boolean(string $column): Column
     {
-        return $this->addColumn($name, 'BOOLEAN');
+        return $this->addColumn($column, 'BOOLEAN');
     }
     
     /**
      * 日期字段（纯日期，无时间）。对齐 Laravel Blueprint::date()。
      */
-    public function date(string $name): Column
+    public function date(string $column): Column
     {
-        return $this->addColumn($name, 'DATE');
+        return $this->addColumn($column, 'DATE');
     }
 
     /**
      * 日期时间字段。声明名对齐 Laravel Blueprint::dateTime()。
-     * PHP 方法名大小写不敏感 → 老调用 $table->datetime() 照常解析到这里，零改动。
-     * ⚠️ 不能再单独声明小写 datetime()（会 Fatal: Cannot redeclare）。
      */
-    public function dateTime(string $name): Column
-    {
-        return $this->addColumn($name, 'DATETIME');
-    }
-
-    /**
-     * 带时区日期时间字段（对齐 Laravel Blueprint::dateTimeTz()）
-     */
-    public function dateTimeTz(string $column): Column
+    public function dateTime(string $column, ?int $precision = 0): Column
     {
         return $this->addColumn($column, 'DATETIME');
     }
 
     /**
-     * 时间戳字段
+     * 带时区日期时间字段（对齐 Laravel Blueprint::dateTimeTz()）
      */
-    public function timestamp(string $name): Column
+    public function dateTimeTz(string $column, ?int $precision = 0): Column
     {
-        return $this->addColumn($name, 'TIMESTAMP');
+        return $this->addColumn($column, 'DATETIME');
+    }
+
+    /**
+     * 时间戳字段（对齐 Laravel Blueprint::timestamp()）
+     */
+    public function timestamp(string $column, ?int $precision = 0): Column
+    {
+        return $this->addColumn($column, 'TIMESTAMP');
     }
 
     /**
      * 带时区时间戳字段（对齐 Laravel Blueprint::timestampTz()）
      */
-    public function timestampTz(string $column): Column
+    public function timestampTz(string $column, ?int $precision = 0): Column
     {
         return $this->addColumn($column, 'TIMESTAMP');
     }
@@ -832,100 +855,117 @@ class Blueprint
     //  Laravel FK 约定）、spatial 类型（geometry/point... 极少用）。需要再问 user 单独加。
     // ════════════════════════════════════════════════════════════════════════
 
-    /** 时间字段（无日期） */
-    public function time(string $name): Column
+    /** 时间字段（无日期）（对齐 Laravel Blueprint::time） */
+    public function time(string $column, ?int $precision = 0): Column
     {
-        return $this->addColumn($name, 'TIME');
+        return $this->addColumn($column, 'TIME');
     }
 
     /** 年份字段 */
-    public function year(string $name): Column
+    public function year(string $column): Column
     {
-        return $this->addColumn($name, 'YEAR');
+        return $this->addColumn($column, 'YEAR');
     }
 
-    /** 小整数 SMALLINT */
-    public function smallInteger(string $name): Column
+    /** 小整数 SMALLINT（对齐 Laravel Blueprint::smallInteger） */
+    public function smallInteger(string $column, bool $autoIncrement = false, bool $unsigned = false): Column
     {
-        return $this->addColumn($name, 'SMALLINT');
+        $col = $this->addColumn($column, 'SMALLINT');
+        if ($autoIncrement) {
+            $col->definition['autoIncrement'] = true;
+            $col->definition['primary'] = true;
+        }
+        if ($unsigned) {
+            $col->unsigned();
+        }
+        return $col;
     }
 
-    /** 中整数 MEDIUMINT */
-    public function mediumInteger(string $name): Column
+    /** 中整数 MEDIUMINT（对齐 Laravel Blueprint::mediumInteger） */
+    public function mediumInteger(string $column, bool $autoIncrement = false, bool $unsigned = false): Column
     {
-        return $this->addColumn($name, 'MEDIUMINT');
+        $col = $this->addColumn($column, 'MEDIUMINT');
+        if ($autoIncrement) {
+            $col->definition['autoIncrement'] = true;
+            $col->definition['primary'] = true;
+        }
+        if ($unsigned) {
+            $col->unsigned();
+        }
+        return $col;
     }
 
-    /** 无符号整数族（= 对应整数 + ->unsigned()） */
-    public function unsignedInteger(string $name): Column       { return $this->integer($name)->unsigned(); }
-    public function unsignedBigInteger(string $name): Column    { return $this->bigInteger($name)->unsigned(); }
-    public function unsignedTinyInteger(string $name): Column   { return $this->tinyInteger($name)->unsigned(); }
-    public function unsignedSmallInteger(string $name): Column  { return $this->smallInteger($name)->unsigned(); }
-    public function unsignedMediumInteger(string $name): Column { return $this->mediumInteger($name)->unsigned(); }
+    /** 无符号整数族（对齐 Laravel Blueprint::unsigned*Integer） */
+    public function unsignedInteger(string $column, bool $autoIncrement = false): Column       { return $this->integer($column, $autoIncrement, true); }
+    public function unsignedBigInteger(string $column, bool $autoIncrement = false): Column    { return $this->bigInteger($column, $autoIncrement, true); }
+    public function unsignedTinyInteger(string $column, bool $autoIncrement = false): Column   { return $this->tinyInteger($column, $autoIncrement, true); }
+    public function unsignedSmallInteger(string $column, bool $autoIncrement = false): Column  { return $this->smallInteger($column, $autoIncrement, true); }
+    public function unsignedMediumInteger(string $column, bool $autoIncrement = false): Column { return $this->mediumInteger($column, $autoIncrement, true); }
 
-    /** 无符号精确小数 */
-    public function unsignedDecimal(string $name, int $precision = 8, int $scale = 2): Column
+    /** 无符号精确小数（对齐 Laravel Blueprint::unsignedDecimal） */
+    public function unsignedDecimal(string $column, int $total = 8, int $places = 2): Column
     {
-        return $this->decimal($name, $precision, $scale)->unsigned();
+        return $this->decimal($column, $total, $places)->unsigned();
     }
 
-    /** 定长字符串 CHAR */
-    public function char(string $name, int $length = 255): Column
+    /** 定长字符串 CHAR（对齐 Laravel Blueprint::char） */
+    public function char(string $column, ?int $length = null): Column
     {
-        return $this->addColumn($name, "CHAR({$length})");
+        $len = $length ?? 255;
+        return $this->addColumn($column, "CHAR({$len})");
     }
 
     /** 文本族 */
-    public function tinyText(string $name): Column   { return $this->addColumn($name, 'TINYTEXT'); }
-    public function mediumText(string $name): Column { return $this->addColumn($name, 'MEDIUMTEXT'); }
-    public function longText(string $name): Column   { return $this->addColumn($name, 'LONGTEXT'); }
+    public function tinyText(string $column): Column   { return $this->addColumn($column, 'TINYTEXT'); }
+    public function mediumText(string $column): Column { return $this->addColumn($column, 'MEDIUMTEXT'); }
+    public function longText(string $column): Column   { return $this->addColumn($column, 'LONGTEXT'); }
 
-    /** ENUM('a','b',...)；SQLite 退化成 VARCHAR */
-    public function enum(string $name, array $values): Column
+    /** ENUM('a','b',...)；SQLite/PG 退化成 VARCHAR */
+    public function enum(string $column, array $allowed): Column
     {
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
-        $quoted = implode(',', array_map(fn($v) => "'" . addslashes((string)$v) . "'", $values));
+        $quoted = implode(',', array_map(fn($v) => "'" . addslashes((string)$v) . "'", $allowed));
         $type = $driver === 'mysql' ? "ENUM({$quoted})" : 'VARCHAR(255)';
-        return $this->addColumn($name, $type);
+        return $this->addColumn($column, $type);
     }
 
-    /** SET('a','b',...)；SQLite 退化成 VARCHAR */
-    public function set(string $name, array $values): Column
+    /** SET('a','b',...)；SQLite/PG 退化成 VARCHAR */
+    public function set(string $column, array $allowed): Column
     {
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
-        $quoted = implode(',', array_map(fn($v) => "'" . addslashes((string)$v) . "'", $values));
+        $quoted = implode(',', array_map(fn($v) => "'" . addslashes((string)$v) . "'", $allowed));
         $type = $driver === 'mysql' ? "SET({$quoted})" : 'VARCHAR(255)';
-        return $this->addColumn($name, $type);
+        return $this->addColumn($column, $type);
     }
 
     /** jsonb —— MySQL 无 jsonb，映射 JSON（SQLite TEXT） */
-    public function jsonb(string $name): Column
+    public function jsonb(string $column): Column
     {
-        return $this->json($name);
+        return $this->json($column);
     }
 
     /** UUID（CHAR(36)） / ULID（CHAR(26)） */
-    public function uuid(string $name = 'uuid'): Column { return $this->addColumn($name, 'CHAR(36)'); }
-    public function ulid(string $name = 'ulid'): Column { return $this->addColumn($name, 'CHAR(26)'); }
+    public function uuid(string $column = 'uuid'): Column { return $this->addColumn($column, 'CHAR(36)'); }
+    public function ulid(string $column = 'ulid'): Column { return $this->addColumn($column, 'CHAR(26)'); }
 
     /** IP 地址（VARCHAR(45)，容纳 IPv6） */
-    public function ipAddress(string $name = 'ip_address'): Column
+    public function ipAddress(string $column = 'ip_address'): Column
     {
-        return $this->addColumn($name, 'VARCHAR(45)');
+        return $this->addColumn($column, 'VARCHAR(45)');
     }
 
     /** MAC 地址（VARCHAR(17)） */
-    public function macAddress(string $name = 'mac_address'): Column
+    public function macAddress(string $column = 'mac_address'): Column
     {
-        return $this->addColumn($name, 'VARCHAR(17)');
+        return $this->addColumn($column, 'VARCHAR(17)');
     }
 
     /** 二进制 BLOB */
-    public function binary(string $name): Column
+    public function binary(string $column): Column
     {
-        return $this->addColumn($name, 'BLOB');
+        return $this->addColumn($column, 'BLOB');
     }
 
     /** Laravel auth 的 remember_token：VARCHAR(100) nullable */
@@ -937,10 +977,10 @@ class Blueprint
     // ════════════════════════════════════════════════════════════════════════
 
     /**
-     * 自动添加 created_at 和 updated_at
+     * 自动添加 created_at 和 updated_at（对齐 Laravel Blueprint::timestamps）
      * 数据库自动管理时间戳
      */
-    public function timestamps(): self
+    public function timestamps(?int $precision = 0): self
     {
         // created_at - 插入时自动设置
         $col = $this->addColumn('created_at', 'DATETIME');
@@ -959,33 +999,33 @@ class Blueprint
     /**
      * 带时区 created_at / updated_at（对齐 Laravel Blueprint::timestampsTz()）
      */
-    public function timestampsTz(): self
+    public function timestampsTz(?int $precision = 0): self
     {
-        return $this->timestamps();
+        return $this->timestamps($precision);
     }
     
     /**
-     * 软删除字段
+     * 软删除字段（对齐 Laravel Blueprint::softDeletes()）
      */
-    public function softDeletes(string $column = 'deleted_at'): self
+    public function softDeletes(string $column = 'deleted_at', ?int $precision = 0): self
     {
-        $this->dateTime($column)->nullable();
+        $this->dateTime($column, $precision)->nullable();
         return $this;
     }
 
     /**
      * 带时区软删除字段（对齐 Laravel Blueprint::softDeletesTz()）
      */
-    public function softDeletesTz(string $column = 'deleted_at'): self
+    public function softDeletesTz(string $column = 'deleted_at', ?int $precision = 0): self
     {
-        $this->dateTimeTz($column)->nullable();
+        $this->dateTimeTz($column, $precision)->nullable();
         return $this;
     }
     
     /**
-     * 添加索引
+     * 添加索引（对齐 Laravel Blueprint::index）
      */
-    public function index(string|array $columns, ?string $name = null): self
+    public function index(string|array $columns, ?string $name = null, ?string $algorithm = null): self
     {
         $columns = is_array($columns) ? $columns : [$columns];
         // 若相同列集合已声明过索引（如 ->unique()->index() 连写），跳过冗余普通索引
@@ -1006,9 +1046,9 @@ class Blueprint
     }
 
     /**
-     * 添加唯一索引
+     * 添加唯一索引（对齐 Laravel Blueprint::unique）
      */
-    public function unique(string|array $columns, ?string $name = null): self
+    public function unique(string|array $columns, ?string $name = null, ?string $algorithm = null): self
     {
         $columns = is_array($columns) ? $columns : [$columns];
         $name = $name ?? 'uniq_' . implode('_', $columns);
@@ -1032,19 +1072,24 @@ class Blueprint
         return $this;
     }
 
-    /** 删除列（alter 模式）。对齐 Laravel $table->dropColumn()，支持单个或数组。 */
-    public function dropColumn(string|array $columns): self
+    /** 删除列（alter 模式）。对齐 Laravel $table->dropColumn($columns)（支持单个、数组或可变参数）。 */
+    public function dropColumn(array|string ...$columns): self
     {
-        foreach ((array)$columns as $c) {
-            $this->dropColumns[] = $c;
+        foreach ($columns as $col) {
+            foreach ((array) $col as $c) {
+                $this->dropColumns[] = (string) $c;
+            }
         }
         return $this;
     }
 
-    /** 删除索引（alter 模式）。对齐 Laravel $table->dropIndex()（传索引名）。 */
-    public function dropIndex(string $name): self
+    /** 删除索引（alter 模式）。对齐 Laravel $table->dropIndex($index)（支持索引名或列名数组）。 */
+    public function dropIndex(string|array $index): self
     {
-        $this->dropIndexes[] = $name;
+        $indexName = is_array($index)
+            ? 'idx_' . implode('_', $index)
+            : $index;
+        $this->dropIndexes[] = $indexName;
         return $this;
     }
 
@@ -1321,11 +1366,11 @@ class Column
     }
     
     /**
-     * 允许为空
+     * 允许为空（对齐 Laravel ColumnDefinition::nullable）
      */
-    public function nullable(): self
+    public function nullable(bool $value = true): self
     {
-        $this->definition['nullable'] = true;
+        $this->definition['nullable'] = $value;
         return $this;
     }
     
@@ -1371,16 +1416,20 @@ class Column
     }
     
     /**
-     * 唯一约束（委托给 Blueprint 创建唯一索引，与 Column::index() 一致）
+     * 唯一约束（对齐 Laravel ColumnDefinition::unique）
      *
      * 用法: $table->string('email', 100)->unique()
      *       $table->char('fingerprint', 32)->unique('uniq_crash_groups_fingerprint')
      */
-    public function unique(?string $name = null): self
+    public function unique(bool|string|null $indexName = true): self
     {
+        if ($indexName === false) {
+            $this->definition['unique'] = false;
+            return $this;
+        }
         $this->definition['unique'] = true;
         if ($this->blueprint) {
-            $this->blueprint->unique($this->rawName, $name);
+            $this->blueprint->unique($this->rawName, is_string($indexName) ? $indexName : null);
         }
         return $this;
     }
@@ -1395,15 +1444,18 @@ class Column
     }
     
     /**
-     * 添加索引（链式调用，委托给 Blueprint）
+     * 添加索引（对齐 Laravel ColumnDefinition::index）
      * 
      * 用法: $table->string('user_id')->index()
      *       $table->string('user_id')->index('idx_custom_name')
      */
-    public function index(?string $name = null): self
+    public function index(bool|string|null $indexName = true): self
     {
+        if ($indexName === false) {
+            return $this;
+        }
         if ($this->blueprint) {
-            $this->blueprint->index($this->rawName, $name);
+            $this->blueprint->index($this->rawName, is_string($indexName) ? $indexName : null);
         }
         return $this;
     }
