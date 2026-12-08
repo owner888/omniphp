@@ -100,13 +100,14 @@ class Schema
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
-        if ($driver === 'mysql') {
-            // MySQL 直接 DROP COLUMN
+        if ($driver === 'mysql' || $driver === 'pgsql') {
+            // MySQL / PostgreSQL 直接 DROP COLUMN
             foreach ($columns as $col) {
                 if (self::hasColumn($table, $col)) {
                     $escapedTable = DB::escapeIdentifier($table);
                     $escapedCol = DB::escapeIdentifier($col);
-                    DB::execute("ALTER TABLE {$escapedTable} DROP COLUMN {$escapedCol}");
+                    $ifExists = $driver === 'pgsql' ? 'IF EXISTS ' : '';
+                    DB::execute("ALTER TABLE {$escapedTable} DROP COLUMN {$ifExists}{$escapedCol}");
                 }
             }
             return;
@@ -184,6 +185,11 @@ class Schema
         $escapedFrom = DB::escapeIdentifier($from);
         $escapedTo = DB::escapeIdentifier($to);
         
+        if ($driver === 'pgsql') {
+            DB::execute("ALTER TABLE {$escapedTable} RENAME COLUMN {$escapedFrom} TO {$escapedTo}");
+            return;
+        }
+
         if ($driver === 'mysql') {
             // MySQL: 需要获取列类型来 CHANGE COLUMN
             $cleanTable = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
@@ -245,6 +251,23 @@ class Schema
     }
     
     /**
+     * 拆分 schema.table（如 core.users -> ['core', 'users']；users -> [null, 'users']）
+     *
+     * @return array{0: ?string, 1: string}
+     */
+    private static function splitSchemaTable(string $table): array
+    {
+        if (str_contains($table, '.')) {
+            [$schema, $tbl] = explode('.', $table, 2);
+            return [
+                (string) preg_replace('/[^a-zA-Z0-9_]/', '', $schema),
+                (string) preg_replace('/[^a-zA-Z0-9_]/', '', $tbl),
+            ];
+        }
+        return [null, (string) preg_replace('/[^a-zA-Z0-9_]/', '', $table)];
+    }
+
+    /**
      * 检查表是否存在
      */
     public static function hasTable(string $table): bool
@@ -253,7 +276,7 @@ class Schema
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
         // 过滤表名防止注入
-        $cleanTable = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
+        [$schema, $cleanTable] = self::splitSchemaTable($table);
         
         if ($driver === 'sqlite') {
             $stmt = $pdo->prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?");
@@ -262,6 +285,19 @@ class Schema
         } elseif ($driver === 'mysql') {
             $stmt = $pdo->prepare("SHOW TABLES LIKE ?");
             $stmt->execute([$cleanTable]);
+            return count($stmt->fetchAll()) > 0;
+        } elseif ($driver === 'pgsql') {
+            if ($schema !== null && $schema !== '') {
+                $stmt = $pdo->prepare(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = ? AND table_name = ? LIMIT 1"
+                );
+                $stmt->execute([$schema, $cleanTable]);
+            } else {
+                $stmt = $pdo->prepare(
+                    "SELECT table_name FROM information_schema.tables WHERE table_schema = ANY(current_schemas(false)) AND table_name = ? LIMIT 1"
+                );
+                $stmt->execute([$cleanTable]);
+            }
             return count($stmt->fetchAll()) > 0;
         }
         
@@ -276,8 +312,8 @@ class Schema
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
-        $cleanTable = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
-        $cleanColumn = preg_replace('/[^a-zA-Z0-9_]/', '', $column);
+        [$schema, $cleanTable] = self::splitSchemaTable($table);
+        $cleanColumn = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $column);
         
         try {
             if ($driver === 'sqlite') {
@@ -295,6 +331,19 @@ class Schema
                     "SELECT COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?"
                 );
                 $stmt->execute([$cleanTable, $cleanColumn]);
+                return count($stmt->fetchAll()) > 0;
+            } elseif ($driver === 'pgsql') {
+                if ($schema !== null && $schema !== '') {
+                    $stmt = $pdo->prepare(
+                        "SELECT column_name FROM information_schema.columns WHERE table_schema = ? AND table_name = ? AND column_name = ? LIMIT 1"
+                    );
+                    $stmt->execute([$schema, $cleanTable, $cleanColumn]);
+                } else {
+                    $stmt = $pdo->prepare(
+                        "SELECT column_name FROM information_schema.columns WHERE table_schema = ANY(current_schemas(false)) AND table_name = ? AND column_name = ? LIMIT 1"
+                    );
+                    $stmt->execute([$cleanTable, $cleanColumn]);
+                }
                 return count($stmt->fetchAll()) > 0;
             }
         } catch (\Exception $e) {
@@ -500,8 +549,8 @@ class Schema
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
-        $cleanTable = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
-        $cleanIndex = preg_replace('/[^a-zA-Z0-9_]/', '', $indexName);
+        [$schema, $cleanTable] = self::splitSchemaTable($table);
+        $cleanIndex = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $indexName);
         
         try {
             if ($driver === 'sqlite') {
@@ -514,11 +563,63 @@ class Schema
                 );
                 $stmt->execute([$cleanTable, $cleanIndex]);
                 return count($stmt->fetchAll()) > 0;
+            } elseif ($driver === 'pgsql') {
+                if ($schema !== null && $schema !== '') {
+                    $stmt = $pdo->prepare(
+                        "SELECT indexname FROM pg_indexes WHERE schemaname = ? AND tablename = ? AND indexname = ? LIMIT 1"
+                    );
+                    $stmt->execute([$schema, $cleanTable, $cleanIndex]);
+                } else {
+                    $stmt = $pdo->prepare(
+                        "SELECT indexname FROM pg_indexes WHERE schemaname = ANY(current_schemas(false)) AND tablename = ? AND indexname = ? LIMIT 1"
+                    );
+                    $stmt->execute([$cleanTable, $cleanIndex]);
+                }
+                return count($stmt->fetchAll()) > 0;
             }
         } catch (\Exception $e) {
             return false;
         }
         
+        return false;
+    }
+
+    /**
+     * 检查约束是否存在（唯一约束 / 外键 / CHECK 约束，PostgreSQL / MySQL 兼容）
+     */
+    public static function hasConstraint(string $table, string $constraintName): bool
+    {
+        $pdo = DB::connection();
+        $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        [$schema, $cleanTable] = self::splitSchemaTable($table);
+        $cleanConstraint = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $constraintName);
+
+        try {
+            if ($driver === 'pgsql') {
+                if ($schema !== null && $schema !== '') {
+                    $stmt = $pdo->prepare(
+                        "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = ? AND table_name = ? AND constraint_name = ? LIMIT 1"
+                    );
+                    $stmt->execute([$schema, $cleanTable, $cleanConstraint]);
+                } else {
+                    $stmt = $pdo->prepare(
+                        "SELECT constraint_name FROM information_schema.table_constraints WHERE table_schema = ANY(current_schemas(false)) AND table_name = ? AND constraint_name = ? LIMIT 1"
+                    );
+                    $stmt->execute([$cleanTable, $cleanConstraint]);
+                }
+                return count($stmt->fetchAll()) > 0;
+            } elseif ($driver === 'mysql') {
+                $stmt = $pdo->prepare(
+                    "SELECT CONSTRAINT_NAME FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND CONSTRAINT_NAME = ? LIMIT 1"
+                );
+                $stmt->execute([$cleanTable, $cleanConstraint]);
+                return count($stmt->fetchAll()) > 0;
+            }
+        } catch (\Exception $e) {
+            return false;
+        }
+
         return false;
     }
 }
@@ -555,7 +656,7 @@ class Blueprint
         $driver = DB::connection()->getAttribute(\PDO::ATTR_DRIVER_NAME);
         $this->columns[] = [
             'name' => DB::escapeIdentifier($name),
-            'type' => $driver === 'mysql' ? 'BIGINT' : 'INTEGER',
+            'type' => ($driver === 'mysql' || $driver === 'pgsql') ? 'BIGINT' : 'INTEGER',
             'unsigned' => $driver === 'mysql',
             'nullable' => false,
             'primary' => true,
@@ -621,7 +722,11 @@ class Blueprint
     {
         $pdo = DB::connection();
         $driver = $pdo->getAttribute(\PDO::ATTR_DRIVER_NAME);
-        $type = $driver === 'mysql' ? 'JSON' : 'TEXT';
+        $type = match ($driver) {
+            'mysql' => 'JSON',
+            'pgsql' => 'JSONB',
+            default => 'TEXT',
+        };
         return $this->addColumn($name, $type);
     }
     
@@ -910,7 +1015,7 @@ class Blueprint
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
         foreach ($this->columns as $col) {
-            $type = $col['type'];
+            $type = $driver === 'pgsql' ? self::mapPgType($col['type']) : $col['type'];
             
             // MySQL UNSIGNED 支持
             if ($driver === 'mysql' && !empty($col['unsigned'])) {
@@ -920,18 +1025,22 @@ class Blueprint
             $line = "{$col['name']} {$type}";
             
             if (!empty($col['primary'])) {
-                $line .= ' PRIMARY KEY';
-                if (!empty($col['autoIncrement'])) {
-                    $line .= ($driver === 'mysql') ? ' AUTO_INCREMENT' : ' AUTOINCREMENT';
+                if (!empty($col['autoIncrement']) && $driver === 'pgsql') {
+                    $line .= ' GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY';
+                } else {
+                    $line .= ' PRIMARY KEY';
+                    if (!empty($col['autoIncrement'])) {
+                        $line .= ($driver === 'mysql') ? ' AUTO_INCREMENT' : ' AUTOINCREMENT';
+                    }
                 }
             }
             
-            if (empty($col['nullable'])) {
+            if (empty($col['nullable']) && !($driver === 'pgsql' && !empty($col['primary']))) {
                 $line .= ' NOT NULL';
             }
             
             if (isset($col['default'])) {
-                $line .= " DEFAULT {$col['default']}";
+                $line .= ' DEFAULT ' . self::formatDefaultForDriver((string) $col['default'], $type, $driver);
             }
             
             // MySQL 支持 ON UPDATE
@@ -959,6 +1068,24 @@ class Blueprint
                     $sql .= "BEGIN\n";
                     $sql .= "  UPDATE {$this->table} SET {$col['name']} = CURRENT_TIMESTAMP WHERE id = NEW.id;\n";
                     $sql .= "END";
+                }
+            }
+        } elseif ($driver === 'pgsql') {
+            foreach ($this->columns as $col) {
+                if (isset($col['onUpdate'])) {
+                    $rawCol = trim((string) $col['name'], '"` ');
+                    $rawTbl = str_replace(['"', '.', ' '], ['', '_', ''], $this->table);
+                    $fnName = 'omniphp_set_' . $rawCol;
+                    $trigName = 'trg_' . $rawTbl . '_' . $rawCol;
+                    $sql .= ";\n\n"
+                        . "CREATE OR REPLACE FUNCTION {$fnName}() RETURNS TRIGGER AS \$\$\n"
+                        . "BEGIN\n"
+                        . "  NEW.{$col['name']} = CURRENT_TIMESTAMP;\n"
+                        . "  RETURN NEW;\n"
+                        . "END;\n"
+                        . "\$\$ LANGUAGE plpgsql;\n"
+                        . "DROP TRIGGER IF EXISTS {$trigName} ON {$this->table};\n"
+                        . "CREATE TRIGGER {$trigName} BEFORE UPDATE ON {$this->table} FOR EACH ROW EXECUTE FUNCTION {$fnName}()";
                 }
             }
         }
@@ -992,7 +1119,7 @@ class Blueprint
         $driver = $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         
         foreach ($this->columns as $col) {
-            $type = $col['type'];
+            $type = $driver === 'pgsql' ? self::mapPgType($col['type']) : $col['type'];
             
             // MySQL UNSIGNED 支持
             if ($driver === 'mysql' && !empty($col['unsigned'])) {
@@ -1006,7 +1133,7 @@ class Blueprint
             }
             
             if (isset($col['default'])) {
-                $line .= " DEFAULT {$col['default']}";
+                $line .= ' DEFAULT ' . self::formatDefaultForDriver((string) $col['default'], $type, $driver);
             }
             
             $sql = "ALTER TABLE {$this->table} ADD COLUMN {$line}";
@@ -1048,15 +1175,15 @@ class Blueprint
             ];
         }
 
-        // 删索引（MySQL 走 ALTER TABLE DROP INDEX；SQLite 是独立 DROP INDEX）
+        // 删索引（MySQL 走 ALTER TABLE DROP INDEX；SQLite / PostgreSQL 是独立 DROP INDEX）
         foreach ($this->dropIndexes as $idxName) {
             $escapedIndexName = DB::escapeIdentifier($idxName);
             $operations[] = [
                 'type' => 'drop_index',
                 'index' => $idxName,
-                'sql' => $driver === 'sqlite'
-                    ? "DROP INDEX IF EXISTS {$escapedIndexName}"
-                    : "ALTER TABLE {$this->table} DROP INDEX {$escapedIndexName}",
+                'sql' => $driver === 'mysql'
+                    ? "ALTER TABLE {$this->table} DROP INDEX {$escapedIndexName}"
+                    : "DROP INDEX IF EXISTS {$escapedIndexName}",
             ];
         }
 
@@ -1080,6 +1207,34 @@ class Blueprint
     public function toAlterSqls(): array
     {
         return array_column($this->getAlterOperations(), 'sql');
+    }
+
+    private static function mapPgType(string $type): string
+    {
+        return match (strtoupper($type)) {
+            'TINYINT', 'YEAR' => 'SMALLINT',
+            'MEDIUMINT' => 'INTEGER',
+            'DOUBLE' => 'DOUBLE PRECISION',
+            'FLOAT' => 'REAL',
+            'DATETIME', 'TIMESTAMP' => 'TIMESTAMPTZ',
+            'TINYTEXT', 'MEDIUMTEXT', 'LONGTEXT' => 'TEXT',
+            'BLOB' => 'BYTEA',
+            'JSON' => 'JSONB',
+            default => $type,
+        };
+    }
+
+    private static function formatDefaultForDriver(string $default, string $type, string $driver): string
+    {
+        if ($driver === 'pgsql' && strtoupper($type) === 'BOOLEAN') {
+            if ($default === '0' || $default === "'0'") {
+                return 'FALSE';
+            }
+            if ($default === '1' || $default === "'1'") {
+                return 'TRUE';
+            }
+        }
+        return $default;
     }
 }
 

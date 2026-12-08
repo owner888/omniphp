@@ -52,6 +52,8 @@ class DB
                 $pdo = new PDO($dsn, null, null, self::$config['options'] ?? []);
             } elseif ($driver === 'mysql') {
                 $pdo = new AsyncMysqlPdo(self::$config);
+            } elseif (in_array($driver, ['pgsql', 'postgres', 'postgresql'], true)) {
+                $pdo = new AsyncPostgresPdo(self::$config);
             } else {
                 $dsn = sprintf(
                     '%s:host=%s;port=%d;dbname=%s;charset=%s',
@@ -113,7 +115,7 @@ class DB
      */
     public static function close(): void
     {
-        if (self::$pdo instanceof AsyncMysqlPdo) {
+        if (self::$pdo instanceof AsyncMysqlPdo || self::$pdo instanceof AsyncPostgresPdo) {
             self::$pdo->close();
         }
         self::$pdo = null;
@@ -128,7 +130,13 @@ class DB
     public static function isConnectionError(\PDOException $e): bool
     {
         $errorInfo = $e->errorInfo ?? [];
+        $sqlState = (string) ($errorInfo[0] ?? '');
         $errorCode = $errorInfo[1] ?? 0;
+
+        // PostgreSQL 连接丢失/服务重启 SQLSTATE（08xxx 连接异常, 57P01/02/03 管理员关闭/崩溃）
+        if (in_array($sqlState, ['08000', '08001', '08003', '08004', '08006', '08007', '57P01', '57P02', '57P03'], true)) {
+            return true;
+        }
         
         // MySQL 连接丢失的错误码
         // 2006 - MySQL server has gone away
@@ -148,6 +156,9 @@ class DB
             'broken pipe',
             'connection reset by peer',
             'no connection to the server',
+            'server closed the connection unexpectedly',
+            'terminating connection due to administrator command',
+            'connection is closed',
             'decryption failed or bad record mac',
             'ssl connection has been closed unexpectedly',
         ];
@@ -166,6 +177,9 @@ class DB
      */
     public static function inTransaction(): bool
     {
+        if (self::$pdo instanceof AsyncMysqlPdo || self::$pdo instanceof AsyncPostgresPdo) {
+            return self::$pdo->inTransaction();
+        }
         return self::$inTransaction;
     }
     
@@ -187,6 +201,11 @@ class DB
                     self::$pdo->close();
                 }
                 self::$pdo = new AsyncMysqlPdo($config);
+            } elseif (in_array($driver, ['pgsql', 'postgres', 'postgresql'], true)) {
+                if (self::$pdo instanceof AsyncPostgresPdo) {
+                    self::$pdo->close();
+                }
+                self::$pdo = new AsyncPostgresPdo($config);
             } else {
                 // 根据驱动构建 DSN
                 $dsn = self::buildDsn($config);
@@ -258,17 +277,26 @@ class DB
      */
     public static function escapeIdentifier(string $identifier, ?PDO $pdo = null): string
     {
-        // 移除危险字符，只允许字母、数字、下划线
-        $identifier = preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
-        
         $driver = ($pdo ?? self::connection())->getAttribute(PDO::ATTR_DRIVER_NAME);
-        
-        return match($driver) {
-            'mysql' => "`{$identifier}`",           // MySQL 使用反引号
-            'pgsql' => "\"{$identifier}\"",         // PostgreSQL 使用双引号
-            'sqlite' => "\"{$identifier}\"",        // SQLite 使用双引号
-            default => $identifier,
+        $quote = static fn (string $part): string => match ($driver) {
+            'mysql' => "`{$part}`",           // MySQL 使用反引号
+            'pgsql' => "\"{$part}\"",         // PostgreSQL 使用双引号
+            'sqlite' => "\"{$part}\"",        // SQLite 使用双引号
+            default => $part,
         };
+
+        // 支持 schema.table 形式的点分限定标识符（如 core.users -> "core"."users"）
+        if (str_contains($identifier, '.')) {
+            $parts = array_filter(
+                array_map(static fn (string $p): string => (string) preg_replace('/[^a-zA-Z0-9_]/', '', $p), explode('.', $identifier)),
+                static fn (string $p): bool => $p !== '',
+            );
+            return implode('.', array_map($quote, $parts));
+        }
+
+        // 移除危险字符，只允许字母、数字、下划线
+        $clean = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
+        return $quote($clean);
     }
     
     /**
@@ -292,7 +320,7 @@ class DB
             return $stmt->fetchAll();
         } catch (\PDOException $e) {
             // 事务中不自动重连（重连后事务状态会丢失，必须让上层重试整个事务）
-            if (!self::$inTransaction && self::isConnectionError($e)) {
+            if (!self::inTransaction() && self::isConnectionError($e)) {
                 Logger::warning("[DB] Connection lost, reconnecting for query...");
                 self::reconnect();
                 $stmt = self::connection()->prepare($sql);
@@ -314,7 +342,7 @@ class DB
             return $stmt->rowCount();
         } catch (\PDOException $e) {
             // 事务中不自动重连
-            if (!self::$inTransaction && self::isConnectionError($e)) {
+            if (!self::inTransaction() && self::isConnectionError($e)) {
                 Logger::warning("[DB] Connection lost, reconnecting for execute...");
                 self::reconnect();
                 $stmt = self::connection()->prepare($sql);

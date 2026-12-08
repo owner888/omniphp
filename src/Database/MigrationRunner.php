@@ -119,17 +119,31 @@ class MigrationRunner
                     throw new \Exception("迁移文件必须返回 Migration 实例");
                 }
                 
-                // DDL（CREATE TABLE、ALTER TABLE）不使用事务：
-                // - SQLite: DDL 在事务中可能导致数据丢失
-                // - MySQL: DDL 会触发隐式 COMMIT，事务包裹是假保护
-                // 两者都直接执行 DDL，失败则抛异常由外层 catch 处理
-                $instance->up();
-                
-                DB::table($this->migrationsTable)->insert([
-                    'migration' => $migration['name'],
-                    'batch' => $batch,
-                    'executed_at' => date('Y-m-d H:i:s'),
-                ]);
+                // PostgreSQL 支持事务性 DDL（CREATE/ALTER/INDEX 失败可完整回滚）；
+                // SQLite / MySQL DDL 无法安全事务回滚，保持直接执行。
+                $driver = DB::connection()->getAttribute(\PDO::ATTR_DRIVER_NAME);
+                if ($driver === 'pgsql') {
+                    DB::beginTransaction();
+                    try {
+                        $instance->up();
+                        DB::table($this->migrationsTable)->insert([
+                            'migration' => $migration['name'],
+                            'batch' => $batch,
+                            'executed_at' => date('Y-m-d H:i:s'),
+                        ]);
+                        DB::commit();
+                    } catch (\Throwable $e) {
+                        DB::rollBack();
+                        throw $e;
+                    }
+                } else {
+                    $instance->up();
+                    DB::table($this->migrationsTable)->insert([
+                        'migration' => $migration['name'],
+                        'batch' => $batch,
+                        'executed_at' => date('Y-m-d H:i:s'),
+                    ]);
+                }
                 
                 $executed[] = $migration['name'];
                 Logger::info("✓ 迁移成功: {$migration['name']}");

@@ -36,6 +36,7 @@ class QueryBuilder
     private ?int $offset = null;
     private bool $distinct = false;
     private ?string $forceIndex = null;
+    private ?string $lock = null;
     private ?string $lastExecutedSql = null;
     
     public function __construct(PDO $pdo, string $table)
@@ -705,6 +706,24 @@ class QueryBuilder
     }
 
     /**
+     * 悲观排他锁（FOR UPDATE，SQLite 静默跳过）
+     */
+    public function lockForUpdate(): self
+    {
+        $this->lock = 'update';
+        return $this;
+    }
+
+    /**
+     * 共享读锁（PostgreSQL / MySQL 8+: FOR SHARE，SQLite 静默跳过）
+     */
+    public function sharedLock(): self
+    {
+        $this->lock = 'share';
+        return $this;
+    }
+
+    /**
      * 限制数量
      */
     public function limit(int $limit): self
@@ -1336,16 +1355,35 @@ class QueryBuilder
             if (!$res) {
                 return false;
             }
+            if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
+                return true;
+            }
             $lastId = $this->pdo->lastInsertId();
             return ($lastId && is_numeric($lastId) && (int)$lastId > 0) ? (int)$lastId : true;
         });
     }
     
     /**
-     * 插入并返回 ID
+     * 插入并返回 ID（PostgreSQL 使用原子 RETURNING "id"，避免跨 Fiber 序列竞态）
      */
-    public function insertGetId(array $data): string
+    public function insertGetId(array $data, string $idColumn = 'id'): string
     {
+        if ($this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME) === 'pgsql') {
+            return (string) $this->executeQuery(function() use ($data, $idColumn): string {
+                $columns = implode(', ', array_map(fn($col) => $this->escapeId($col), array_keys($data)));
+                $placeholders = implode(', ', array_fill(0, count($data), '?'));
+                $escapedId = $this->escapeId($idColumn);
+
+                $sql = "INSERT INTO {$this->table} ({$columns}) VALUES ({$placeholders}) RETURNING {$escapedId}";
+                $this->lastExecutedSql = $sql;
+
+                $stmt = $this->pdo->prepare($sql);
+                $stmt->execute(array_values($data));
+                $id = $stmt->fetchColumn();
+                return $id !== false && $id !== null ? (string) $id : (string) $this->pdo->lastInsertId();
+            });
+        }
+
         $this->insert($data);
         return (string) $this->pdo->lastInsertId();
     }
@@ -1428,8 +1466,12 @@ class QueryBuilder
                 $stmt2->execute([$tableName]);
                 
                 return true;
+            } elseif ($driver === 'pgsql') {
+                // PostgreSQL: TRUNCATE TABLE ... RESTART IDENTITY 重置自增序列
+                $stmt = $this->pdo->prepare("TRUNCATE TABLE {$this->table} RESTART IDENTITY");
+                return $stmt->execute();
             } else {
-                // MySQL/PostgreSQL: 使用 TRUNCATE
+                // MySQL: 使用 TRUNCATE
                 $stmt = $this->pdo->prepare("TRUNCATE TABLE {$this->table}");
                 return $stmt->execute();
             }
@@ -1478,8 +1520,25 @@ class QueryBuilder
         $sql .= $this->buildHavingSql();
         $sql .= $this->buildOrderBySql();
         $sql .= $this->buildLimitSql();
+        $sql .= $this->buildLockSql();
         
         return $sql;
+    }
+
+    private function buildLockSql(): string
+    {
+        if ($this->lock === null) {
+            return '';
+        }
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if ($driver === 'sqlite') {
+            return '';
+        }
+        return match ($this->lock) {
+            'update' => ' FOR UPDATE',
+            'share'  => ' FOR SHARE',
+            default  => '',
+        };
     }
     
     /**

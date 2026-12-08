@@ -58,7 +58,7 @@ class DatabaseManager
      */
     public static function closeConnection(string $name): void
     {
-        if (isset(self::$connections[$name]) && self::$connections[$name] instanceof AsyncMysqlPdo) {
+        if (isset(self::$connections[$name]) && (self::$connections[$name] instanceof AsyncMysqlPdo || self::$connections[$name] instanceof AsyncPostgresPdo)) {
             self::$connections[$name]->close();
         }
         unset(self::$connections[$name]);
@@ -70,7 +70,7 @@ class DatabaseManager
     public static function closeAll(): void
     {
         foreach (self::$connections as $conn) {
-            if ($conn instanceof AsyncMysqlPdo) {
+            if ($conn instanceof AsyncMysqlPdo || $conn instanceof AsyncPostgresPdo) {
                 $conn->close();
             }
         }
@@ -120,6 +120,11 @@ class DatabaseManager
                 
             case 'mysql':
                 return self::createMysqlPdo($config);
+
+            case 'pgsql':
+            case 'postgres':
+            case 'postgresql':
+                return self::createPostgresPdo($config);
                 
             default:
                 throw new \Exception("Unsupported database driver: {$driver}");
@@ -165,6 +170,14 @@ class DatabaseManager
     private static function createMysqlPdo(array $config): PDO
     {
         return new AsyncMysqlPdo($config);
+    }
+
+    /**
+     * 创建 PostgreSQL PDO 连接（原生非阻塞 libpq / Fiber 驱动）
+     */
+    private static function createPostgresPdo(array $config): PDO
+    {
+        return new AsyncPostgresPdo($config);
     }
     
     /**

@@ -41,6 +41,7 @@
         "phpunit/phpunit": "^11.5"
     },
     "suggest": {
+        "ext-pgsql": "Required for the native async PostgreSQL driver (AsyncPostgresPdo)",
         "ext-redis": "Required for the Redis cache driver, the Redis Stream queue and the rate-limit middleware"
     },
     "autoload": {

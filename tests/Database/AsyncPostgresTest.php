@@ -1,0 +1,520 @@
+<?php
+
+declare(strict_types=1);
+
+namespace OmniPHP\Tests\Database;
+
+use OmniPHP\Config;
+use OmniPHP\Database\AsyncPostgresPdo;
+use OmniPHP\Database\AsyncPostgresStatement;
+use OmniPHP\Database\Blueprint;
+use OmniPHP\Database\DatabaseManager;
+use OmniPHP\Database\DB;
+use OmniPHP\Database\MigrationRunner;
+use OmniPHP\Database\Schema;
+use OmniPHP\Database\UpsertValue;
+use Owner888\Async\AbortController;
+use Owner888\Async\Async;
+use Owner888\Async\Loop;
+use PDO;
+use PDOException;
+use PHPUnit\Framework\TestCase;
+
+final class AsyncPostgresTest extends TestCase
+{
+    private ?AsyncPostgresPdo $pdo = null;
+
+    protected function setUp(): void
+    {
+        Loop::reset();
+        DB::close();
+        DatabaseManager::closeAll();
+    }
+
+    protected function tearDown(): void
+    {
+        if ($this->pdo !== null) {
+            try {
+                $this->pdo->exec('DROP SCHEMA IF EXISTS omniphp_pg_test CASCADE');
+            } catch (\Throwable) {
+                // ignore
+            }
+            $this->pdo->close();
+            $this->pdo = null;
+        }
+        DB::close();
+        DatabaseManager::closeAll();
+    }
+
+    // ==================== Pure Parameter Tokenizer Unit Tests ====================
+
+    public function testTranslateParametersPreservesLiteralsCommentsCastsAndJsonbOperators(): void
+    {
+        // 1. Positional ? with string literals, escaped quotes, E-strings, dollar quotes, comments, casts, JSONB operators
+        $sql = <<<'SQL'
+            SELECT 'what?' AS q1,
+                   'it''s ?' AS q2,
+                   E'escaped \' ?' AS q3,
+                   $$dollar ? quote$$ AS q4,
+                   $tag$nested ? tag$tag$ AS q5,
+                   "col?name",
+                   data ?? 'email' AS has_email,
+                   data ?| array['a','b'] AS has_any,
+                   data ?& array['a','b'] AS has_all,
+                   val::int AS casted -- comment with ?
+            /* outer /* nested ? comment */ ? */
+            FROM users
+            WHERE id = ? AND status = ? AND note = ?
+        SQL;
+
+        [$pgSql, $params] = AsyncPostgresStatement::translateParameters($sql, [10, 'active', 'hi?']);
+
+        self::assertSame([10, 'active', 'hi?'], $params);
+        self::assertStringContainsString("'what?'", $pgSql);
+        self::assertStringContainsString("'it''s ?'", $pgSql);
+        self::assertStringContainsString("E'escaped \\' ?'", $pgSql);
+        self::assertStringContainsString('$$dollar ? quote$$', $pgSql);
+        self::assertStringContainsString('$tag$nested ? tag$tag$', $pgSql);
+        self::assertStringContainsString('"col?name"', $pgSql);
+        self::assertStringContainsString("data ? 'email'", $pgSql);
+        self::assertStringContainsString("data ?| array['a','b']", $pgSql);
+        self::assertStringContainsString("data ?& array['a','b']", $pgSql);
+        self::assertStringContainsString('val::int', $pgSql);
+        self::assertStringContainsString('WHERE id = $1 AND status = $2 AND note = $3', $pgSql);
+
+        // 2. Named parameters with reuse & ::cast coexistence
+        $namedSql = 'SELECT :uid::varchar AS u1, :uid AS u2 WHERE status = :status';
+        [$pgNamed, $namedParams] = AsyncPostgresStatement::translateParameters($namedSql, [
+            ':uid' => 'abcdef0123456789',
+            'status' => 1,
+        ]);
+        self::assertSame('SELECT $1::varchar AS u1, $1 AS u2 WHERE status = $2', $pgNamed);
+        self::assertSame(['abcdef0123456789', 1], $namedParams);
+    }
+
+    // ==================== Live PostgreSQL 18 Integration Tests ====================
+
+    /** @return array<string, mixed> */
+    private function pgConfig(array $overrides = []): array
+    {
+        if (!extension_loaded('pgsql')) {
+            self::markTestSkipped('ext-pgsql not loaded');
+        }
+        $host = getenv('PG_TEST_HOST') ?: '127.0.0.1';
+        $port = (int) (getenv('PG_TEST_PORT') ?: 5432);
+        $db = getenv('PG_TEST_DATABASE') ?: 'omniphp_test';
+        $user = getenv('PG_TEST_USER') ?: (function_exists('get_current_user') ? get_current_user() : 'postgres');
+        $pass = getenv('PG_TEST_PASSWORD') ?: '';
+
+        $sock = @fsockopen($host, $port, $errno, $errstr, 0.5);
+        if (!$sock) {
+            self::markTestSkipped("Local PostgreSQL not reachable on {$host}:{$port} ({$errstr})");
+        }
+        fclose($sock);
+
+        return array_merge([
+            'driver' => 'pgsql',
+            'host' => $host,
+            'port' => $port,
+            'database' => $db,
+            'username' => $user,
+            'password' => $pass,
+            'schema' => 'omniphp_pg_test, public',
+            'pool_size' => 8,
+            'connect_timeout' => 3.0,
+            'query_timeout' => 5.0,
+        ], $overrides);
+    }
+
+    private function bootPg(array $overrides = []): AsyncPostgresPdo
+    {
+        $cfg = $this->pgConfig($overrides);
+        $pdo = new AsyncPostgresPdo($cfg);
+        $pdo->exec('DROP SCHEMA IF EXISTS omniphp_pg_test CASCADE; CREATE SCHEMA omniphp_pg_test; SET search_path TO omniphp_pg_test, public');
+        $pdo->close();
+
+        $this->pdo = new AsyncPostgresPdo($cfg);
+        DB::init($this->pdo, $cfg);
+        return $this->pdo;
+    }
+
+    public function testDriverAttributesTypesJsonbAndBinaryRoundtrip(): void
+    {
+        $pdo = $this->bootPg();
+
+        self::assertSame('pgsql', $pdo->getAttribute(PDO::ATTR_DRIVER_NAME));
+        self::assertSame('async ext-pgsql', $pdo->getAttribute(PDO::ATTR_SERVER_INFO));
+        self::assertNotSame('', (string) $pdo->getAttribute(PDO::ATTR_SERVER_VERSION));
+
+        // Verify DatabaseManager::connection('pgsql') works too
+        Config::set('database.pg_secondary', $this->pgConfig());
+        $sec = DatabaseManager::connection('pg_secondary');
+        self::assertInstanceOf(AsyncPostgresPdo::class, $sec);
+        self::assertSame('pgsql', $sec->getAttribute(PDO::ATTR_DRIVER_NAME));
+        DatabaseManager::closeConnection('pg_secondary');
+
+        // Native types: bool, null, int, float, bytea, jsonb + JSONB ? operator
+        $pdo->exec('CREATE TABLE type_check (
+            id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
+            flag BOOLEAN NOT NULL,
+            score DOUBLE PRECISION,
+            note TEXT,
+            meta JSONB NOT NULL,
+            blob BYTEA
+        )');
+
+        $binary = "\x00\x01\x02\xfe\xffhello-bytea";
+        $stmt = $pdo->prepare('INSERT INTO type_check (flag, score, note, meta, blob) VALUES (?, ?, ?, ?::jsonb, ?) RETURNING id');
+        $stmt->bindValue(1, true, PDO::PARAM_BOOL);
+        $stmt->bindValue(2, 98.5);
+        $stmt->bindValue(3, null, PDO::PARAM_NULL);
+        $stmt->bindValue(4, json_encode(['email' => 'a@b.test', 'q' => 'what?']));
+        $stmt->bindValue(5, $binary, PDO::PARAM_LOB);
+        $stmt->execute();
+
+        $id = (int) $stmt->fetchColumn();
+        self::assertSame(1, $id);
+        self::assertSame('1', $pdo->lastInsertId());
+
+        // Query using JSONB `?` (escaped via `??`) alongside positional `?`
+        $q = $pdo->prepare("SELECT * FROM type_check WHERE meta ?? 'email' AND id = ? AND flag = ?");
+        $q->execute([$id, true]);
+        $row = $q->fetch(PDO::FETCH_ASSOC);
+
+        self::assertIsArray($row);
+        self::assertSame(1, $row['id']);
+        self::assertTrue($row['flag']);
+        self::assertSame(98.5, $row['score']);
+        self::assertNull($row['note']);
+        self::assertSame($binary, $row['blob']);
+        self::assertSame('what?', json_decode((string) $row['meta'], true)['q']);
+    }
+
+    public function testQueryBuilderDialectUpsertLocksSoftDeletesAndMultiSchema(): void
+    {
+        $this->bootPg();
+
+        Schema::create('omniphp_pg_test.articles', static function (Blueprint $table): void {
+            $table->id();
+            $table->string('slug', 64)->unique();
+            $table->string('title', 120);
+            $table->integer('views')->default(0);
+            $table->boolean('published')->default(0);
+            $table->json('tags')->nullable();
+            $table->timestamps();
+            $table->softDeletes();
+        });
+
+        self::assertTrue(Schema::hasTable('omniphp_pg_test.articles'));
+        self::assertTrue(Schema::hasColumn('omniphp_pg_test.articles', 'slug'));
+        self::assertTrue(Schema::hasIndex('omniphp_pg_test.articles', 'uniq_slug'));
+
+        // insertGetId (uses atomic RETURNING "id")
+        $id1 = (int) DB::table('omniphp_pg_test.articles')->insertGetId([
+            'slug' => 'pg-18',
+            'title' => 'PostgreSQL 18 Fiber',
+            'views' => 10,
+            'published' => true,
+            'tags' => json_encode(['pg', 'fiber']),
+        ]);
+        $id2 = (int) DB::table('omniphp_pg_test.articles')->insertGetId([
+            'slug' => 'strict-types',
+            'title' => 'Strict Types',
+            'views' => 5,
+            'published' => false,
+        ]);
+        self::assertSame(1, $id1);
+        self::assertSame(2, $id2);
+
+        // Verify updated_at BEFORE UPDATE trigger advances updated_at automatically
+        $before = DB::table('omniphp_pg_test.articles')->where('id', $id1)->first();
+        usleep(15_000);
+        DB::table('omniphp_pg_test.articles')->where('id', $id1)->update(['title' => 'PostgreSQL 18 Async']);
+        $after = DB::table('omniphp_pg_test.articles')->where('id', $id1)->first();
+        self::assertNotSame($before['updated_at'], $after['updated_at']);
+
+        // Upsert (ON CONFLICT DO UPDATE with UpsertValue::increment & overwrite)
+        DB::table('omniphp_pg_test.articles')->upsert(
+            [
+                ['slug' => 'pg-18', 'title' => 'PG 18 Updated', 'views' => 10, 'published' => true],
+                ['slug' => 'new-post', 'title' => 'Brand New', 'views' => 1, 'published' => true],
+            ],
+            'slug',
+            ['title', 'views' => UpsertValue::increment(5)],
+        );
+        $upserted = DB::table('omniphp_pg_test.articles')->where('slug', 'pg-18')->first();
+        self::assertSame('PG 18 Updated', $upserted['title']);
+        self::assertSame(15, $upserted['views']);
+        self::assertSame(3, DB::table('omniphp_pg_test.articles')->count());
+
+        // Pagination, inRandomOrder (RANDOM()), and row locks (FOR UPDATE / FOR SHARE) inside transaction
+        $page = DB::table('omniphp_pg_test.articles')->orderBy('id', 'ASC')->paginate(1, 2);
+        self::assertCount(2, $page['data']);
+        self::assertSame(3, $page['total']);
+
+        $random = DB::table('omniphp_pg_test.articles')->inRandomOrder()->limit(2)->get();
+        self::assertCount(2, $random);
+
+        DB::transaction(static function () use ($id1): void {
+            $locked = DB::table('omniphp_pg_test.articles')->where('id', $id1)->lockForUpdate()->first();
+            self::assertSame($id1, $locked['id']);
+            $shared = DB::table('omniphp_pg_test.articles')->where('id', $id1)->sharedLock()->first();
+            self::assertSame($id1, $shared['id']);
+        });
+
+        // Soft delete + truncate RESTART IDENTITY
+        DB::table('omniphp_pg_test.articles')->where('id', $id2)->update(['deleted_at' => date('Y-m-d H:i:sP')]);
+        self::assertSame(2, DB::table('omniphp_pg_test.articles')->whereNull('deleted_at')->count());
+
+        DB::table('omniphp_pg_test.articles')->truncate();
+        $resetId = (int) DB::table('omniphp_pg_test.articles')->insertGetId([
+            'slug' => 'after-truncate',
+            'title' => 'Sequence Reset',
+            'views' => 0,
+            'published' => true,
+        ]);
+        self::assertSame(1, $resetId);
+
+        // Schema alter: addColumn, renameColumn, dropColumn, createIndex, dropIndex, hasConstraint
+        Schema::table('omniphp_pg_test.articles', static function (Blueprint $table): void {
+            $table->string('author', 64)->nullable();
+            $table->index('author', 'idx_articles_author');
+        });
+        self::assertTrue(Schema::hasColumn('omniphp_pg_test.articles', 'author'));
+        self::assertTrue(Schema::hasIndex('omniphp_pg_test.articles', 'idx_articles_author'));
+        self::assertTrue(Schema::hasConstraint('omniphp_pg_test.articles', 'articles_pkey'));
+
+        Schema::renameColumn('omniphp_pg_test.articles', 'author', 'writer');
+        self::assertFalse(Schema::hasColumn('omniphp_pg_test.articles', 'author'));
+        self::assertTrue(Schema::hasColumn('omniphp_pg_test.articles', 'writer'));
+
+        Schema::dropIndex('omniphp_pg_test.articles', 'idx_articles_author');
+        self::assertFalse(Schema::hasIndex('omniphp_pg_test.articles', 'idx_articles_author'));
+
+        Schema::dropColumn('omniphp_pg_test.articles', 'writer');
+        self::assertFalse(Schema::hasColumn('omniphp_pg_test.articles', 'writer'));
+    }
+
+    public function testTransactionalDdlMigrationRollbackAndIdempotency(): void
+    {
+        $this->bootPg();
+        $tmpDir = sys_get_temp_dir() . '/omniphp_pg_mig_' . bin2hex(random_bytes(4));
+        mkdir($tmpDir, 0755, true);
+
+        try {
+            // Migration 1: valid table creation
+            file_put_contents($tmpDir . '/2026_12_08_000001_create_widgets.php', ltrim(<<<'PHP'
+                <?php
+                declare(strict_types=1);
+                use OmniPHP\Database\Blueprint;
+                use OmniPHP\Database\Migration;
+                use OmniPHP\Database\Schema;
+                return new class extends Migration {
+                    public function up(): void {
+                        Schema::create('widgets', function (Blueprint $table): void {
+                            $table->id();
+                            $table->string('code', 32)->unique();
+                            $table->timestamps();
+                            $table->softDeletes();
+                        });
+                    }
+                    public function down(): void {
+                        Schema::dropIfExists('widgets');
+                    }
+                };
+            PHP));
+
+            // Migration 2: creates a table then fails -> PG transactional DDL MUST roll back table creation!
+            file_put_contents($tmpDir . '/2026_12_08_000002_failing_ddl.php', ltrim(<<<'PHP'
+                <?php
+                declare(strict_types=1);
+                use OmniPHP\Database\Blueprint;
+                use OmniPHP\Database\Migration;
+                use OmniPHP\Database\Schema;
+                return new class extends Migration {
+                    public function up(): void {
+                        Schema::create('should_rollback_tbl', function (Blueprint $table): void {
+                            $table->id();
+                        });
+                        throw new \RuntimeException('Simulated failure mid-migration');
+                    }
+                    public function down(): void {
+                        Schema::dropIfExists('should_rollback_tbl');
+                    }
+                };
+            PHP));
+
+            $runner = new MigrationRunner($tmpDir);
+            try {
+                $runner->migrate();
+                self::fail('Expected failing migration to throw');
+            } catch (\RuntimeException $e) {
+                self::assertStringContainsString('Simulated failure', $e->getMessage());
+            }
+
+            // Migration 1 committed, Migration 2's CREATE TABLE was atomically rolled back!
+            self::assertTrue(Schema::hasTable('widgets'));
+            self::assertFalse(Schema::hasTable('should_rollback_tbl'));
+
+            // Remove failing migration & re-run -> idempotent (0 pending)
+            unlink($tmpDir . '/2026_12_08_000002_failing_ddl.php');
+            self::assertSame([], $runner->migrate());
+        } finally {
+            array_map('unlink', glob($tmpDir . '/*.php') ?: []);
+            @rmdir($tmpDir);
+        }
+    }
+
+    public function testConcurrentFibersNonBlockingTransactionsPoolBackpressureTimeoutAndRecovery(): void
+    {
+        $pdo = $this->bootPg(['pool_size' => 3, 'query_timeout' => 5.0]);
+        $pdo->exec('CREATE TABLE tx_items (id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, label TEXT NOT NULL)');
+
+        // 1. Non-blocking proof: 3 concurrent pg_sleep(0.15) + concurrent timer Fiber finish in < 0.30s
+        Async::run(static function () use ($pdo): void {
+            $timerTicks = 0;
+            $t0 = microtime(true);
+
+            $fTimer = Async::spawn(static function () use (&$timerTicks): void {
+                for ($i = 0; $i < 4; $i++) {
+                    Async::delay(0.03);
+                    $timerTicks++;
+                }
+            });
+
+            $queries = [];
+            for ($i = 1; $i <= 3; $i++) {
+                $queries[] = Async::spawn(static fn (): mixed => $pdo->query("SELECT pg_sleep(0.15), {$i} AS n")->fetchColumn(1));
+            }
+
+            $results = array_map(static fn ($f) => $f->await(), $queries);
+            $fTimer->await();
+            $elapsed = microtime(true) - $t0;
+
+            self::assertSame([1, 2, 3], $results);
+            self::assertSame(4, $timerTicks);
+            self::assertLessThan(0.35, $elapsed, "3 concurrent 150ms PG queries should overlap, took {$elapsed}s");
+        });
+
+        // 2. Concurrent Fiber transaction isolation: Fiber A inserts & rolls back, Fiber B inserts & commits
+        Async::run(static function () use ($pdo): void {
+            $fa = Async::spawn(static function () use ($pdo): void {
+                $pdo->beginTransaction();
+                self::assertTrue($pdo->inTransaction());
+                $pdo->prepare('INSERT INTO tx_items (label) VALUES (?)')->execute(['rolled_back']);
+                Async::delay(0.08);
+                $pdo->rollBack();
+                self::assertFalse($pdo->inTransaction());
+            });
+
+            $fb = Async::spawn(static function () use ($pdo): void {
+                Async::delay(0.02);
+                $pdo->beginTransaction();
+                self::assertTrue($pdo->inTransaction());
+                $pdo->prepare('INSERT INTO tx_items (label) VALUES (?)')->execute(['committed']);
+                Async::delay(0.02);
+                $pdo->commit();
+                self::assertFalse($pdo->inTransaction());
+            });
+
+            $fa->await();
+            $fb->await();
+        });
+
+        $labels = $pdo->query('SELECT label FROM tx_items ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+        self::assertSame(['committed'], $labels);
+
+        // 3. Pool backpressure: pool_size=3 with 7 concurrent queries queues cleanly via Deferred waiters
+        Async::run(static function () use ($pdo): void {
+            $fibers = [];
+            for ($i = 1; $i <= 7; $i++) {
+                $fibers[] = Async::spawn(static fn (): mixed => $pdo->query("SELECT pg_sleep(0.03), {$i} AS k")->fetchColumn(1));
+            }
+            $vals = array_map(static fn ($f) => $f->await(), $fibers);
+            self::assertSame([1, 2, 3, 4, 5, 6, 7], $vals);
+            self::assertLessThanOrEqual(3, $pdo->pool()->activeCount());
+        });
+
+        // 4. Query timeout + pg_cancel_query + clean recovery
+        $timedOut = false;
+        $t0 = microtime(true);
+        try {
+            $pdo->runQuery('SELECT pg_sleep(3.0)', [], [], 0.12);
+        } catch (PDOException $e) {
+            $timedOut = true;
+            self::assertSame('57014', $e->errorInfo[0] ?? null);
+        }
+        self::assertTrue($timedOut, 'Expected long PG query to time out with SQLSTATE 57014');
+        self::assertLessThan(0.8, microtime(true) - $t0);
+
+        // 5. AbortSignal cancellation
+        $aborted = false;
+        Async::run(static function () use ($pdo, &$aborted): void {
+            $ac = new AbortController();
+            Async::spawn(static function () use ($ac): void {
+                Async::delay(0.08);
+                $ac->abort();
+            });
+            try {
+                $pdo->runQuery('SELECT pg_sleep(3.0)', [], [], 5.0, $ac->signal);
+            } catch (PDOException $e) {
+                $aborted = true;
+                self::assertSame('57014', $e->errorInfo[0] ?? null);
+            }
+        });
+        self::assertTrue($aborted, 'Expected query to cancel via AbortSignal');
+
+        // 6. Error inside TX -> rollback -> pool stays completely healthy
+        try {
+            $pdo->beginTransaction();
+            $pdo->exec('SELECT * FROM nonexistent_table_xyz');
+            self::fail('Expected syntax/undefined table PDOException');
+        } catch (PDOException $e) {
+            self::assertSame('42P01', $e->errorInfo[0] ?? null);
+            $pdo->rollBack();
+        }
+        self::assertSame(1, $pdo->query('SELECT 1 AS ok')->fetchColumn());
+    }
+
+    public function testLongPostgresQueryDoesNotBlockConcurrentHttpRequests(): void
+    {
+        $pdo = $this->bootPg(['pool_size' => 4, 'query_timeout' => 5.0]);
+
+        Async::run(static function () use ($pdo): void {
+            $server = new \Owner888\Server\Http\HttpServer(
+                static function (\Owner888\Server\Http\Request $req, \Owner888\Server\Http\ResponseWriter $writer) use ($pdo): void {
+                    if ($req->path === '/slow-pg') {
+                        $val = $pdo->query('SELECT pg_sleep(0.20), 99 AS ans')->fetchColumn(1);
+                        $writer->text('slow:' . $val);
+                        return;
+                    }
+                    $writer->text('fast:ok');
+                },
+                new \Owner888\Server\ServerConfig(host: '127.0.0.1', port: 0, drainTimeout: 1.0),
+            );
+            $server->listen();
+            $port = $server->port();
+            $serverFiber = Async::spawn(static fn () => $server->serve());
+
+            try {
+                $http = new \Owner888\Http\HttpClient();
+                $slowFiber = Async::spawn(static fn () => $http->send(new \Owner888\Http\Request('GET', "http://127.0.0.1:{$port}/slow-pg", ['Connection' => 'close']))->body->all());
+
+                // Give /slow-pg 20ms to enter pg_sleep(0.20) on PostgreSQL
+                Async::delay(0.02);
+                $fastStart = microtime(true);
+                $fastBody = $http->send(new \Owner888\Http\Request('GET', "http://127.0.0.1:{$port}/fast", ['Connection' => 'close']))->body->all();
+                $fastElapsed = microtime(true) - $fastStart;
+
+                $slowBody = $slowFiber->await();
+
+                self::assertSame('fast:ok', $fastBody);
+                self::assertSame('slow:99', $slowBody);
+                self::assertLessThan(0.10, $fastElapsed, "Fast HTTP request was blocked by slow PG query ({$fastElapsed}s)");
+            } finally {
+                $server->stop();
+                $serverFiber->await();
+            }
+        });
+    }
+}
