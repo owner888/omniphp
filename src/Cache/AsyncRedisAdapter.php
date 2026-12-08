@@ -222,6 +222,12 @@ class AsyncRedisAdapter
         return ClientLoop::run(fn (): array => $this->client->lRange($key, $start, $stop));
     }
 
+    public function lTrim(string $key, int $start, int $stop): bool
+    {
+        $res = ClientLoop::run(fn (): mixed => $this->client->command('LTRIM', $key, $start, $stop));
+        return $res === true || $res === 'OK';
+    }
+
     public function hGet(string $key, string $field): string|false
     {
         return ClientLoop::run(fn (): ?string => $this->client->hGet($key, $field)) ?? false;
@@ -230,6 +236,16 @@ class AsyncRedisAdapter
     public function hSet(string $key, string $field, mixed $value): int
     {
         return ClientLoop::run(fn (): int => $this->client->hSet($key, $field, (string) $value));
+    }
+
+    public function hExists(string $key, string $field): bool
+    {
+        return (bool) ClientLoop::run(fn (): mixed => $this->client->command('HEXISTS', $key, $field));
+    }
+
+    public function hIncrBy(string $key, string $field, int $value): int
+    {
+        return (int) ClientLoop::run(fn (): mixed => $this->client->command('HINCRBY', $key, $field, $value));
     }
 
     /** @return array<string, string> */
@@ -394,6 +410,39 @@ class AsyncRedisAdapter
             return $rows;
         }
         return self::pairsToMap($reply);
+    }
+
+    public function publish(string $channel, string $message): int
+    {
+        return (int) ClientLoop::run(fn (): mixed => $this->client->command('PUBLISH', $channel, $message));
+    }
+
+    /**
+     * Compatible with phpredis `$redis->eval($script, $args, $numKeys)`.
+     *
+     * @param array<int|string, mixed> $args
+     */
+    public function eval(string $script, array $args = [], int $numKeys = 0): mixed
+    {
+        $flat = array_values(array_map(
+            static fn (mixed $a): string|int|float|bool => is_scalar($a) ? $a : (string) $a,
+            $args,
+        ));
+        return ClientLoop::run(fn (): mixed => $this->client->command('EVAL', $script, $numKeys, ...$flat));
+    }
+
+    /**
+     * Compatible with phpredis `$redis->evalSha($sha1, $args, $numKeys)`.
+     *
+     * @param array<int|string, mixed> $args
+     */
+    public function evalSha(string $sha1, array $args = [], int $numKeys = 0): mixed
+    {
+        $flat = array_values(array_map(
+            static fn (mixed $a): string|int|float|bool => is_scalar($a) ? $a : (string) $a,
+            $args,
+        ));
+        return ClientLoop::run(fn (): mixed => $this->client->command('EVALSHA', $sha1, $numKeys, ...$flat));
     }
 
     // ==================== Raw / Pipeline / Multi ====================
