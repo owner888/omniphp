@@ -33,37 +33,22 @@ class RateLimitMiddleware implements Middleware
         $ip = $ctx->ip();
         $key = "{$this->prefix}:{$ip}";
 
-        // Lua 单次原子执行固定窗口限流，兼容 Ubuntu 官方 Redis 8.0 及更早支持 EVAL 的版本。
-        // 不使用 Redis 8.8 才有的 INCREX，也不退化成非原子的 GET/SET。
-        // 仅新建 key（或修复无 TTL 的旧 key）时设置过期；已达上限不再增加计数。
-        $reply = Redis::eval(<<<'LUA'
-local raw = redis.call('GET', KEYS[1])
-local count = tonumber(raw or '0')
-if count == nil then return redis.error_reply('invalid rate-limit counter') end
-local limit = tonumber(ARGV[1])
-local window = tonumber(ARGV[2])
-if count >= limit then
-    local ttl = redis.call('TTL', KEYS[1])
-    if ttl < 0 then
-        redis.call('EXPIRE', KEYS[1], window)
-        ttl = window
-    end
-    return {count, 0, ttl}
-end
-count = redis.call('INCR', KEYS[1])
-if not raw or redis.call('TTL', KEYS[1]) < 0 then
-    redis.call('EXPIRE', KEYS[1], window)
-end
-return {count, 1, redis.call('TTL', KEYS[1])}
-LUA, [$key, $this->maxRequests, $this->windowSeconds], 1);
-        if (!is_array($reply) || count($reply) !== 3) {
+        // 生产使用支持 INCREX 的官方 Redis >= 8.8，返回 [新计数, 实际增量]；ENX 仅在新建 key 时设置窗口过期。
+        $reply = Redis::rawCommand(
+            'INCREX', $key,
+            'BYINT', '1',
+            'UBOUND', (string) $this->maxRequests,
+            'EX', (string) $this->windowSeconds,
+            'ENX'
+        );
+        if (!is_array($reply) || count($reply) < 2) {
             throw new \RuntimeException('Invalid Redis rate-limit response');
         }
         $count = (int) $reply[0];
-        $retryAfter = max(1, (int) $reply[2]);
 
         // 检查是否超过限制
         if ((int) $reply[1] === 0) {
+            $retryAfter = max(1, (int) Redis::ttl($key)); // 剩余窗口，而非整窗
             return $ctx->error(
                 "Rate limit exceeded. Try again in {$retryAfter} seconds.",
                 429,
@@ -84,7 +69,7 @@ LUA, [$key, $this->maxRequests, $this->windowSeconds], 1);
                 'Content-Type' => 'application/json; charset=utf-8',
                 'X-RateLimit-Limit' => (string) $this->maxRequests,
                 'X-RateLimit-Remaining' => (string) ($this->maxRequests - $count),
-                'X-RateLimit-Reset' => (string) (time() + $retryAfter),
+                'X-RateLimit-Reset' => (string) (time() + $this->windowSeconds),
             ], (string) json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
             return null;
         }
@@ -92,7 +77,7 @@ LUA, [$key, $this->maxRequests, $this->windowSeconds], 1);
         if ($result instanceof Response) {
             $result->header('X-RateLimit-Limit', (string) $this->maxRequests);
             $result->header('X-RateLimit-Remaining', (string) max(0, $this->maxRequests - $count));
-            $result->header('X-RateLimit-Reset', (string) (time() + $retryAfter));
+            $result->header('X-RateLimit-Reset', (string) (time() + $this->windowSeconds));
             return $result;
         }
         
