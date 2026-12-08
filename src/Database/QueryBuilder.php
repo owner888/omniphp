@@ -1596,10 +1596,33 @@ class QueryBuilder
             $bindings = array_merge($bindings, $this->bindings);
             
             $stmt = $this->pdo->prepare($sql);
-            $stmt->execute($bindings);
+            $this->bindValues($stmt, $bindings);
+            $stmt->execute();
             
             return $stmt->rowCount();
         });
+    }
+
+    /**
+     * 按值类型绑定参数（移植自 Laravel Connection::bindValues，避免 PDO SQLite 将 int 绑定为 string 导致 `CASE WHEN ? = 99` 失配）
+     *
+     * @param array<int|string, mixed> $bindings
+     */
+    private function bindValues(\PDOStatement $stmt, array $bindings): void
+    {
+        foreach ($bindings as $key => $value) {
+            $stmt->bindValue(
+                is_string($key) ? $key : $key + 1,
+                $value,
+                match (true) {
+                    is_int($value) => PDO::PARAM_INT,
+                    is_bool($value) => PDO::PARAM_BOOL,
+                    is_null($value) => PDO::PARAM_NULL,
+                    is_resource($value) => PDO::PARAM_LOB,
+                    default => PDO::PARAM_STR,
+                }
+            );
+        }
     }
     
     /**
