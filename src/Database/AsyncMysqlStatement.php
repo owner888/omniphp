@@ -235,6 +235,10 @@ class AsyncMysqlStatement extends PDOStatement
             $out .= $ch;
         }
 
+        if ($positional === [] && str_contains($sql, '?')) {
+            return [$sql, array_values($params)];
+        }
+
         return [$out, $positional];
     }
 

@@ -342,6 +342,12 @@ class AsyncRedisAdapter
         return ClientLoop::run(fn (): array => $this->client->xRange($stream, $start, $end, $count > 0 ? $count : null));
     }
 
+    /** @return array<string, array<string, string>> */
+    public function xRevRange(string $stream, string $end = '+', string $start = '-', int $count = -1): array
+    {
+        return ClientLoop::run(fn (): array => $this->client->xRevRange($stream, $end, $start, $count > 0 ? $count : null));
+    }
+
     public function xDel(string $stream, array $ids): int
     {
         return ClientLoop::run(fn (): int => $this->client->xDel($stream, ...array_map(strval(...), $ids)));

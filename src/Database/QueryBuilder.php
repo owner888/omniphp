@@ -367,7 +367,7 @@ class QueryBuilder
             'type' => 'AND',
             'column' => $this->escapeColumn($column),
             'operator' => 'IN',
-            'value' => $values
+            'value' => array_values($values)
         ];
         
         return $this;
@@ -382,7 +382,7 @@ class QueryBuilder
             'type' => 'AND',
             'column' => $this->escapeColumn($column),
             'operator' => 'NOT IN',
-            'value' => $values
+            'value' => array_values($values)
         ];
         
         return $this;

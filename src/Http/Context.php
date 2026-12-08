@@ -564,6 +564,9 @@ class Context
             $this->cachedPost = $parsed;
         } elseif (str_contains($lowerCt, 'multipart/form-data')) {
             $this->parseMultipart($contentType, $this->rawBody());
+        } elseif (str_contains($lowerCt, 'json')) {
+            $decoded = json_decode($this->rawBody(), true);
+            $this->cachedPost = is_array($decoded) ? $decoded : [];
         }
         return $this->cachedPost;
     }

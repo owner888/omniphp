@@ -53,9 +53,10 @@ final class AsyncRedisAdapterTest extends TestCase
                             'EVALSHA' => ":42\r\n",
                             'LTRIM'   => "+OK\r\n",
                             'HEXISTS' => ":1\r\n",
-                            'HINCRBY' => ":7\r\n",
-                            'PUBLISH' => ":2\r\n",
-                            default   => "+OK\r\n",
+                            'HINCRBY'   => ":7\r\n",
+                            'PUBLISH'   => ":2\r\n",
+                            'XREVRANGE' => "*1\r\n*2\r\n\$3\r\n2-0\r\n*2\r\n\$3\r\njob\r\n\$4\r\nmail\r\n",
+                            default     => "+OK\r\n",
                         };
                         $conn->write($reply, 2.0, $stop);
                     }
@@ -79,6 +80,7 @@ final class AsyncRedisAdapterTest extends TestCase
                 self::assertTrue($adapter->hExists('online', 'u1'));
                 self::assertSame(7, $adapter->hIncrBy('counts', 'u1', 3));
                 self::assertSame(2, $adapter->publish('events', 'hello'));
+                self::assertSame(['2-0' => ['job' => 'mail']], $adapter->xRevRange('stream:failed', '+', '-', 30));
 
                 $adapter->close();
             } finally {
@@ -87,12 +89,27 @@ final class AsyncRedisAdapterTest extends TestCase
             }
         });
 
-        self::assertCount(6, $received);
+        self::assertCount(7, $received);
         self::assertSame(['EVAL', "return redis.call('GET', KEYS[1])", '1', 'my:key', 'arg1'], $received[0]);
         self::assertSame(['EVALSHA', 'deadbeef', '1', 'k1'], $received[1]);
         self::assertSame(['LTRIM', 'mylist', '0', '50'], $received[2]);
         self::assertSame(['HEXISTS', 'online', 'u1'], $received[3]);
         self::assertSame(['HINCRBY', 'counts', 'u1', '3'], $received[4]);
         self::assertSame(['PUBLISH', 'events', 'hello'], $received[5]);
+        self::assertSame(['XREVRANGE', 'stream:failed', '+', '-', 'COUNT', '30'], $received[6]);
+    }
+
+    public function testContextPostParsesJsonBody(): void
+    {
+        $req = \OmniPHP\Http\Context::createRequest(
+            method: 'POST',
+            path: '/api/test',
+            headers: ['Content-Type' => 'application/json; charset=utf-8'],
+            body: '{"user_id":42,"payload":{"text":"hello"}}',
+        );
+        $ctx = new \OmniPHP\Http\Context(\OmniPHP\Http\Context::createMemoryWriter(), $req);
+        self::assertSame(42, $ctx->post('user_id'));
+        self::assertSame(['text' => 'hello'], $ctx->post('payload'));
+        self::assertSame(['user_id' => 42, 'payload' => ['text' => 'hello']], $ctx->post());
     }
 }
