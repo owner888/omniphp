@@ -1150,6 +1150,62 @@ class QueryBuilder
         
         return $totalInserted;
     }
+
+    /**
+     * 批量插入并忽略唯一键冲突（跨 MySQL / SQLite / PostgreSQL 方言）
+     *
+     * @param array<int, array<string, mixed>>|array<string, mixed> $rows 单行或二维行数组
+     * @param string|list<string> $conflictColumns PostgreSQL 可选冲突列（留空则 ON CONFLICT DO NOTHING）
+     * @param int $batchSize 每批条数
+     * @return int 实际插入行数
+     */
+    public function insertOrIgnore(array $rows, string|array $conflictColumns = [], int $batchSize = 500): int
+    {
+        if (empty($rows)) {
+            return 0;
+        }
+        $rows = array_is_list($rows) ? $rows : [$rows];
+        $columns = array_keys($rows[0]);
+        $conflictCols = is_array($conflictColumns)
+            ? array_values(array_filter($conflictColumns, static fn ($c) => is_string($c) && $c !== ''))
+            : ($conflictColumns !== '' ? [$conflictColumns] : []);
+
+        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $totalInserted = 0;
+
+        foreach (array_chunk($rows, $batchSize) as $batch) {
+            $totalInserted += $this->executeQuery(function () use ($batch, $columns, $conflictCols, $driver): int {
+                $escapedColumns = implode(', ', array_map(fn ($col) => $this->escapeId($col), $columns));
+                $placeholderRow = '(' . implode(', ', array_fill(0, count($columns), '?')) . ')';
+                $placeholders = implode(', ', array_fill(0, count($batch), $placeholderRow));
+
+                if ($driver === 'mysql') {
+                    $sql = "INSERT IGNORE INTO {$this->table} ({$escapedColumns}) VALUES {$placeholders}";
+                } elseif ($driver === 'sqlite') {
+                    $sql = "INSERT OR IGNORE INTO {$this->table} ({$escapedColumns}) VALUES {$placeholders}";
+                } else {
+                    $target = $conflictCols !== []
+                        ? ' (' . implode(', ', array_map(fn ($c) => $this->escapeId($c), $conflictCols)) . ')'
+                        : '';
+                    $sql = "INSERT INTO {$this->table} ({$escapedColumns}) VALUES {$placeholders} ON CONFLICT{$target} DO NOTHING";
+                }
+                $this->lastExecutedSql = $sql;
+
+                $bindings = [];
+                foreach ($batch as $row) {
+                    foreach ($columns as $col) {
+                        $bindings[] = $row[$col] ?? null;
+                    }
+                }
+
+                $stmt = $this->pdo->prepare($sql);
+                $stmt->execute($bindings);
+                return $stmt->rowCount();
+            });
+        }
+
+        return $totalInserted;
+    }
     
     /**
      * 批量更新（按主键逐条更新，分批执行）

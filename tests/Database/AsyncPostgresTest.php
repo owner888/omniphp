@@ -233,6 +233,15 @@ final class AsyncPostgresTest extends TestCase
         $after = DB::table('omniphp_pg_test.articles')->where('id', $id1)->first();
         self::assertNotSame($before['updated_at'], $after['updated_at']);
 
+        // insertOrIgnore skips conflicting unique keys cleanly via ON CONFLICT DO NOTHING
+        $inserted = DB::table('omniphp_pg_test.articles')->insertOrIgnore([
+            ['slug' => 'pg-18', 'title' => 'Duplicate Ignored', 'views' => 999],
+            ['slug' => 'ignored-new', 'title' => 'Fresh Row', 'views' => 1],
+        ], 'slug');
+        self::assertSame(1, $inserted);
+        self::assertSame('PostgreSQL 18 Async', DB::table('omniphp_pg_test.articles')->where('slug', 'pg-18')->value('title'));
+        DB::table('omniphp_pg_test.articles')->where('slug', 'ignored-new')->delete();
+
         // Upsert (ON CONFLICT DO UPDATE with UpsertValue::increment & overwrite)
         DB::table('omniphp_pg_test.articles')->upsert(
             [
