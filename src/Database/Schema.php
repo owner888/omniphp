@@ -23,7 +23,7 @@ class Schema
         $callback($blueprint);
         
         $sql = $blueprint->toSql();
-        DB::execute($sql);
+        DB::statement($sql);
         
         // 创建索引（复用 createIndex 自带 hasIndex 幂等判断，重复执行不报错）
         foreach ($blueprint->getIndexes() as $idx) {
@@ -45,12 +45,12 @@ class Schema
             switch ($op['type']) {
                 case 'add_column':
                     if (!self::hasColumn($table, $op['column'])) {   // 已存在跳过（幂等）
-                        DB::execute($op['sql']);
+                        DB::statement($op['sql']);
                     }
                     break;
                 case 'add_index':
                     if (!self::hasIndex($table, $op['index'])) {     // 已存在跳过（幂等）
-                        DB::execute($op['sql']);
+                        DB::statement($op['sql']);
                     }
                     break;
                 // drop / rename 委托给健壮的静态实现：含 SQLite 老版本重建表兜底 + 内部存在性 guard，
@@ -65,7 +65,7 @@ class Schema
                     self::renameColumn($table, $op['from'], $op['to']);
                     break;
                 default:
-                    DB::execute($op['sql']);
+                    DB::statement($op['sql']);
             }
         }
     }
@@ -76,7 +76,7 @@ class Schema
     public static function drop(string $table): void
     {
         $escapedTable = DB::escapeIdentifier($table);
-        DB::execute("DROP TABLE IF EXISTS {$escapedTable}");
+        DB::statement("DROP TABLE IF EXISTS {$escapedTable}");
     }
     
     /**
@@ -152,10 +152,10 @@ class Schema
         // 3. 创建临时表 → 复制数据 → 删除旧表 → 重命名
         // 必须在事务中执行，防止中途失败导致数据丢失（如 DROP 后 RENAME 前崩溃）
         DB::transaction(function() use ($tempTable, $columnDefsStr, $keepColumnsEscaped, $escapedTable) {
-            DB::execute("CREATE TABLE {$tempTable} ({$columnDefsStr})");
-            DB::execute("INSERT INTO {$tempTable} ({$keepColumnsEscaped}) SELECT {$keepColumnsEscaped} FROM {$escapedTable}");
-            DB::execute("DROP TABLE {$escapedTable}");
-            DB::execute("ALTER TABLE {$tempTable} RENAME TO {$escapedTable}");
+            DB::statement("CREATE TABLE {$tempTable} ({$columnDefsStr})");
+            DB::statement("INSERT INTO {$tempTable} ({$keepColumnsEscaped}) SELECT {$keepColumnsEscaped} FROM {$escapedTable}");
+            DB::statement("DROP TABLE {$escapedTable}");
+            DB::statement("ALTER TABLE {$tempTable} RENAME TO {$escapedTable}");
         });
     }
     
@@ -215,7 +215,7 @@ class Schema
         $escapedTo = DB::escapeIdentifier($to);
         
         if ($driver === 'pgsql') {
-            DB::execute("ALTER TABLE {$escapedTable} RENAME COLUMN {$escapedFrom} TO {$escapedTo}");
+            DB::statement("ALTER TABLE {$escapedTable} RENAME COLUMN {$escapedFrom} TO {$escapedTo}");
             return;
         }
 
@@ -235,12 +235,12 @@ class Schema
                 $nullable = $colInfo['IS_NULLABLE'] === 'YES' ? 'NULL' : 'NOT NULL';
                 $default = $colInfo['COLUMN_DEFAULT'] !== null ? "DEFAULT " . $pdo->quote($colInfo['COLUMN_DEFAULT']) : '';
                 
-                DB::execute("ALTER TABLE {$escapedTable} CHANGE COLUMN {$escapedFrom} {$escapedTo} {$colType} {$nullable} {$default}");
+                DB::statement("ALTER TABLE {$escapedTable} CHANGE COLUMN {$escapedFrom} {$escapedTo} {$colType} {$nullable} {$default}");
             }
         } else {
             // SQLite: 尝试 RENAME COLUMN（3.25.0+），失败则重建表
             try {
-                DB::execute("ALTER TABLE {$escapedTable} RENAME COLUMN {$escapedFrom} TO {$escapedTo}");
+                DB::statement("ALTER TABLE {$escapedTable} RENAME COLUMN {$escapedFrom} TO {$escapedTo}");
             } catch (\Exception $e) {
                 // 旧版 SQLite: 重建表
                 $cleanTable = preg_replace('/[^a-zA-Z0-9_]/', '', $table);
@@ -271,10 +271,10 @@ class Schema
                 $newColStr = implode(', ', $newColumns);
                 $defStr = implode(', ', $newColumnDefs);
                 
-                DB::execute("CREATE TABLE {$tempTable} ({$defStr})");
-                DB::execute("INSERT INTO {$tempTable} ({$newColStr}) SELECT {$oldColStr} FROM {$escapedTable}");
-                DB::execute("DROP TABLE {$escapedTable}");
-                DB::execute("ALTER TABLE {$tempTable} RENAME TO {$escapedTable}");
+                DB::statement("CREATE TABLE {$tempTable} ({$defStr})");
+                DB::statement("INSERT INTO {$tempTable} ({$newColStr}) SELECT {$oldColStr} FROM {$escapedTable}");
+                DB::statement("DROP TABLE {$escapedTable}");
+                DB::statement("ALTER TABLE {$tempTable} RENAME TO {$escapedTable}");
             }
         }
     }
@@ -400,7 +400,7 @@ class Schema
         $escapedColumns = implode(', ', array_map(fn($c) => DB::escapeIdentifier($c), $columns));
         $type = $unique ? 'UNIQUE INDEX' : 'INDEX';
         
-        DB::execute("CREATE {$type} {$escapedIndex} ON {$escapedTable} ({$escapedColumns})");
+        DB::statement("CREATE {$type} {$escapedIndex} ON {$escapedTable} ({$escapedColumns})");
     }
     
     /**
@@ -430,9 +430,9 @@ class Schema
         $escapedIndex = DB::escapeIdentifier($indexName);
         
         if ($driver === 'mysql') {
-            DB::execute("ALTER TABLE {$escapedTable} DROP INDEX {$escapedIndex}");
+            DB::statement("ALTER TABLE {$escapedTable} DROP INDEX {$escapedIndex}");
         } else {
-            DB::execute("DROP INDEX IF EXISTS {$escapedIndex}");
+            DB::statement("DROP INDEX IF EXISTS {$escapedIndex}");
         }
     }
     
@@ -500,7 +500,7 @@ class Schema
                 }
                 $selectAggSql = implode(', ', $selectAggs);
                 $setSql = implode(', ', $setClauses);
-                DB::execute(
+                DB::statement(
                     "UPDATE {$escapedTable} t
                      INNER JOIN (
                          SELECT {$groupList}, {$selectAggSql}
@@ -522,7 +522,7 @@ class Schema
                     $setClauses[] = "{$ec} = (SELECT {$fnUpper}(g2.{$ec}) FROM {$escapedTable} g2 WHERE {$matchCond})";
                 }
                 $setSql = implode(', ', $setClauses);
-                DB::execute(
+                DB::statement(
                     "UPDATE {$escapedTable}
                      SET {$setSql}
                      WHERE {$notNullWhere}
@@ -544,7 +544,7 @@ class Schema
             $joinConds = array_map(fn($ec) => "t1.{$ec} = agg.{$ec}", $escapedCols);
             $joinConds[] = "t1.{$escapedId} {$delOp} agg._keep_id";
             $joinSql = implode(' AND ', $joinConds);
-            return DB::execute(
+            return DB::affectingStatement(
                 "DELETE t1 FROM {$escapedTable} t1
                  INNER JOIN (
                      SELECT {$groupList}, {$keepFn}({$escapedId}) AS _keep_id
@@ -556,7 +556,7 @@ class Schema
             );
         }
 
-        return DB::execute(
+        return DB::affectingStatement(
             "DELETE FROM {$escapedTable}
              WHERE {$notNullWhere}
                AND {$escapedId} NOT IN (

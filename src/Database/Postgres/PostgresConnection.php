@@ -246,7 +246,7 @@ final class PostgresConnection
         $this->query('COMMIT');
     }
 
-    public function rollback(): void
+    public function rollBack(): void
     {
         if (!$this->isAlive()) {
             return;

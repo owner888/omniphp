@@ -213,7 +213,7 @@ class AsyncPostgresPdo extends PDO
         ClientLoop::run(function () use ($conn): void {
             try {
                 if ($conn->isAlive()) {
-                    $conn->rollback();
+                    $conn->rollBack();
                 }
             } finally {
                 $this->pool->release($conn);
