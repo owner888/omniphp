@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 测试引导：框架的 Logger / FileCache / Config 要求应用先定义三个路径常量，测试里指向临时目录
  */

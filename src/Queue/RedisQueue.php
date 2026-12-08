@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace OmniPHP\Queue;
 
 use Exception;
@@ -153,7 +155,7 @@ class RedisQueue
         $delayedQueue = (string)Config::get('queue.streams.delayed', 'stream:delayed');
         $score = (int)$task['execute_at'];
 
-        return Redis::zAdd($delayedQueue, $score, json_encode($task, JSON_UNESCAPED_UNICODE)) !== false;
+        return Redis::zAdd($delayedQueue, (float) $score, (string) json_encode($task, JSON_UNESCAPED_UNICODE)) !== false;
     }
 
     public function pop(int $timeout = 0, ?AbortSignal $signal = null): ?array

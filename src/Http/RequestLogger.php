@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * HTTP 请求日志记录器
  * 

@@ -1,5 +1,7 @@
 <?php
 
+declare(strict_types=1);
+
 namespace OmniPHP\Tests\Database;
 
 use OmniPHP\Database\QueryBuilder;

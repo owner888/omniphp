@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 全局异常处理器
  * 
@@ -87,7 +90,7 @@ class ExceptionHandler
             array_merge([
                 'Content-Type' => 'application/json; charset=utf-8',
             ], $e->getHeaders()),
-            json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+            (string) json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE)
         );
     }
     
@@ -122,7 +125,7 @@ class ExceptionHandler
         return new Response(
             500,
             ['Content-Type' => 'application/json; charset=utf-8'],
-            json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+            (string) json_encode($data, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_INVALID_UTF8_SUBSTITUTE)
         );
     }
     

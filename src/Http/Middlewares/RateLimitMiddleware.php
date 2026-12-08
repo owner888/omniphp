@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 限流中间件
  * 
@@ -71,7 +74,7 @@ class RateLimitMiddleware implements Middleware
                 'X-RateLimit-Limit' => (string) $this->maxRequests,
                 'X-RateLimit-Remaining' => (string) ($this->maxRequests - $count),
                 'X-RateLimit-Reset' => (string) (time() + $this->windowSeconds), // 上界估算（精确值需多一次 TTL 查询，不值）
-            ], json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
+            ], (string) json_encode($result, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT));
             return null;
         }
 

@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 查询构建器
  * 
@@ -1344,7 +1347,7 @@ class QueryBuilder
     public function insertGetId(array $data): string
     {
         $this->insert($data);
-        return $this->pdo->lastInsertId();
+        return (string) $this->pdo->lastInsertId();
     }
     
     /**

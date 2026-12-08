@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 轻量级模板引擎（基于 QuickTag 重写，适配 Workerman）
  * 

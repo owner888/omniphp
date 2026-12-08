@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 缓存适配器 - 统一的缓存接口
  * 

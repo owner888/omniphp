@@ -1,4 +1,7 @@
 <?php
+
+declare(strict_types=1);
+
 /**
  * 数据库连接管理器
  * 
@@ -401,7 +404,7 @@ class DB
      */
     public static function lastInsertId(): string
     {
-        return self::connection()->lastInsertId();
+        return (string) self::connection()->lastInsertId();
     }
     
     // ==================== 查询日志 & 慢查询检测 ====================
