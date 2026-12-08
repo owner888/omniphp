@@ -25,6 +25,7 @@ class QueryBuilder
     private PDO $pdo;
     private string $table;
     private array $select = ['*'];
+    private array $selectBindings = [];
     private array $joins = [];
     private array $where = [];
     private array $bindings = [];
@@ -450,6 +451,105 @@ class QueryBuilder
         
         return $this;
     }
+
+    /**
+     * 列与列比较（移植自 Laravel Query\Builder::whereColumn）
+     *
+     * 用法:
+     *   ->whereColumn('first_name', 'last_name')
+     *   ->whereColumn('updated_at', '>', 'created_at')
+     *   ->whereColumn([['first_name', '=', 'last_name'], ['updated_at', '>', 'created_at']])
+     */
+    public function whereColumn(string|array $first, ?string $operator = null, ?string $second = null, string $boolean = 'and'): self
+    {
+        if (is_array($first)) {
+            foreach ($first as $cond) {
+                if (count($cond) === 2) {
+                    $this->whereColumn((string) $cond[0], '=', (string) $cond[1], $boolean);
+                } elseif (count($cond) >= 3) {
+                    $this->whereColumn((string) $cond[0], (string) $cond[1], (string) $cond[2], $boolean);
+                }
+            }
+            return $this;
+        }
+
+        if ($second === null) {
+            $second = $operator ?? '';
+            $operator = '=';
+        }
+
+        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+        $op = $this->validateOperator((string) $operator);
+        $col1 = $this->escapeColumn($first);
+        $col2 = $this->escapeColumn($second);
+
+        $this->where[] = [
+            'type' => $type,
+            'raw' => true,
+            'expression' => "{$col1} {$op} {$col2}",
+            'bindings' => [],
+        ];
+
+        return $this;
+    }
+
+    /**
+     * OR 列与列比较（移植自 Laravel Query\Builder::orWhereColumn）
+     */
+    public function orWhereColumn(string|array $first, ?string $operator = null, ?string $second = null): self
+    {
+        return $this->whereColumn($first, $operator, $second, 'or');
+    }
+
+    /**
+     * JSON 包含查询（移植自 Laravel Query\Builder::whereJsonContains，跨 MySQL / PostgreSQL / SQLite）
+     *
+     * 用法: ->whereJsonContains('options', 'value')
+     */
+    public function whereJsonContains(string $column, mixed $value, string $boolean = 'and', bool $not = false): self
+    {
+        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+        $col = $this->escapeColumn($column);
+        $driver = (string) $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+
+        if ($driver === 'pgsql') {
+            $encoded = (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $expr = "CAST({$col} AS jsonb) @> CAST(? AS jsonb)";
+            $bindings = [$encoded];
+        } elseif ($driver === 'sqlite') {
+            $expr = "EXISTS (SELECT 1 FROM json_each({$col}) WHERE json_each.value = ?)";
+            $bindings = [is_bool($value) ? (int) $value : (is_array($value) ? json_encode($value, JSON_UNESCAPED_UNICODE) : $value)];
+        } else {
+            $encoded = (string) json_encode($value, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+            $expr = "JSON_CONTAINS({$col}, ?)";
+            $bindings = [$encoded];
+        }
+
+        $this->where[] = [
+            'type' => $type,
+            'raw' => true,
+            'expression' => $not ? "NOT ({$expr})" : $expr,
+            'bindings' => $bindings,
+        ];
+
+        return $this;
+    }
+
+    /**
+     * OR JSON 包含查询（移植自 Laravel Query\Builder::orWhereJsonContains）
+     */
+    public function orWhereJsonContains(string $column, mixed $value): self
+    {
+        return $this->whereJsonContains($column, $value, 'or', false);
+    }
+
+    /**
+     * JSON 不包含查询（移植自 Laravel Query\Builder::whereJsonDoesntContain）
+     */
+    public function whereJsonDoesntContain(string $column, mixed $value, string $boolean = 'and'): self
+    {
+        return $this->whereJsonContains($column, $value, $boolean, true);
+    }
     
     /**
      * WHERE BETWEEN
@@ -661,12 +761,36 @@ class QueryBuilder
         }
         
         $this->having[] = [
+            'type' => 'AND',
             'column' => $this->escapeColumn($column),
             'operator' => $this->validateOperator($operator),
             'value' => $value,
         ];
         
         return $this;
+    }
+
+    /**
+     * 原始 HAVING 条件（移植自 Laravel Query\Builder::havingRaw）
+     */
+    public function havingRaw(string $sql, array $bindings = [], string $boolean = 'and'): self
+    {
+        $this->having[] = [
+            'type' => strtoupper($boolean) === 'OR' ? 'OR' : 'AND',
+            'raw' => true,
+            'expression' => $sql,
+            'bindings' => $bindings,
+        ];
+
+        return $this;
+    }
+
+    /**
+     * OR 原始 HAVING 条件（移植自 Laravel Query\Builder::orHavingRaw）
+     */
+    public function orHavingRaw(string $sql, array $bindings = []): self
+    {
+        return $this->havingRaw($sql, $bindings, 'or');
     }
     
     /**
@@ -1384,13 +1508,14 @@ class QueryBuilder
     }
     
     /**
-     * 原始 SELECT 表达式（用于聚合函数等）
+     * 原始 SELECT 表达式（移植自 Laravel Query\Builder::selectRaw，支持绑定参数）
      * 
      * 用法: ->selectRaw('COUNT(*) as cnt, status')->groupBy('status')
      */
-    public function selectRaw(string $expression): self
+    public function selectRaw(string $expression, array $bindings = []): self
     {
         $this->select = [$expression];
+        $this->selectBindings = array_values($bindings);
         return $this;
     }
     
@@ -1535,31 +1660,48 @@ class QueryBuilder
     }
     
     /**
-     * 自增
+     * 自增（移植自 Laravel Query\Builder::increment，支持原子附带更新额外列 $extra）
+     *
+     * @param array<string, mixed> $extra
      */
-    public function increment(string $column, int $amount = 1): int
+    public function increment(string $column, int|float $amount = 1, array $extra = []): int
     {
-        return $this->executeQuery(function() use ($column, $amount) {
-            // 转义列名防止注入
+        return $this->executeQuery(function () use ($column, $amount, $extra): int {
             $escapedColumn = $this->escapeId($column);
-            $sql = "UPDATE {$this->table} SET {$escapedColumn} = {$escapedColumn} + ?";
+            $sets = ["{$escapedColumn} = {$escapedColumn} + ?"];
+            $bindings = [$amount];
+
+            foreach ($extra as $col => $val) {
+                if ($val instanceof RawExpression) {
+                    $sets[] = $this->escapeId((string) $col) . ' = ' . $val->expression;
+                    $bindings = array_merge($bindings, $val->bindings);
+                } else {
+                    $sets[] = $this->escapeId((string) $col) . ' = ?';
+                    $bindings[] = $val;
+                }
+            }
+
+            $sql = "UPDATE {$this->table} SET " . implode(', ', $sets);
             $sql .= $this->buildWhereSql();
-            
-            $bindings = array_merge([$amount], $this->bindings);
-            
+            $this->lastExecutedSql = $sql;
+
+            $bindings = array_merge($bindings, $this->bindings);
+
             $stmt = $this->pdo->prepare($sql);
             $stmt->execute($bindings);
-            
+
             return $stmt->rowCount();
         });
     }
-    
+
     /**
-     * 自减
+     * 自减（移植自 Laravel Query\Builder::decrement，支持原子附带更新额外列 $extra）
+     *
+     * @param array<string, mixed> $extra
      */
-    public function decrement(string $column, int $amount = 1): int
+    public function decrement(string $column, int|float $amount = 1, array $extra = []): int
     {
-        return $this->increment($column, -$amount);
+        return $this->increment($column, -$amount, $extra);
     }
     
     /**
@@ -1572,6 +1714,9 @@ class QueryBuilder
         $sql .= $this->buildIndexHint();   // FORCE INDEX 紧跟在 FROM 之后（仅 MySQL）
         $sql .= $this->buildJoinSql();
         $sql .= $this->buildWhereSql();
+        if (!empty($this->selectBindings)) {
+            $this->bindings = array_merge($this->selectBindings, $this->bindings);
+        }
         $sql .= $this->buildGroupBySql();
         $sql .= $this->buildHavingSql();
         $sql .= $this->buildOrderBySql();
@@ -1726,9 +1871,14 @@ class QueryBuilder
         $conditions = [];
         
         foreach ($this->having as $i => $condition) {
-            $prefix = $i === 0 ? 'HAVING' : 'AND';
-            $conditions[] = "{$prefix} {$condition['column']} {$condition['operator']} ?";
-            $this->havingBindings[] = $condition['value'];
+            $prefix = $i === 0 ? 'HAVING' : ($condition['type'] ?? 'AND');
+            if (!empty($condition['raw'])) {
+                $conditions[] = "{$prefix} {$condition['expression']}";
+                $this->havingBindings = array_merge($this->havingBindings, $condition['bindings'] ?? []);
+            } else {
+                $conditions[] = "{$prefix} {$condition['column']} {$condition['operator']} ?";
+                $this->havingBindings[] = $condition['value'];
+            }
         }
         
         // 将 having bindings 合并到主 bindings 中

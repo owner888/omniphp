@@ -270,6 +270,34 @@ final class AsyncPostgresTest extends TestCase
         self::assertSame(15, $upserted['views']);
         self::assertSame(3, DB::table('omniphp_pg_test.articles')->count());
 
+        // Laravel-ported QueryBuilder methods: whereJsonContains, whereColumn, selectRaw(bindings), havingRaw, decrement($extra)
+        $jsonMatches = DB::table('omniphp_pg_test.articles')
+            ->whereNotNull('tags')
+            ->whereJsonContains('tags', 'fiber')
+            ->get();
+        self::assertCount(1, $jsonMatches);
+        self::assertSame('pg-18', $jsonMatches[0]['slug']);
+
+        $colMatches = DB::table('omniphp_pg_test.articles')
+            ->whereColumn('updated_at', '>=', 'created_at')
+            ->count();
+        self::assertSame(3, $colMatches);
+
+        $havingRows = DB::table('omniphp_pg_test.articles')
+            ->selectRaw('published, SUM(CASE WHEN views >= ? THEN 1 ELSE 0 END) AS high_views', [10])
+            ->groupBy('published')
+            ->havingRaw('SUM(CASE WHEN views >= ? THEN 1 ELSE 0 END) > 0', [10])
+            ->get();
+        self::assertCount(1, $havingRows);
+        self::assertSame(1, (int) $havingRows[0]['high_views']);
+
+        DB::table('omniphp_pg_test.articles')
+            ->where('slug', 'pg-18')
+            ->decrement('views', 3, ['title' => 'PG 18 Decremented']);
+        $afterDec = DB::table('omniphp_pg_test.articles')->where('slug', 'pg-18')->first();
+        self::assertSame(12, $afterDec['views']);
+        self::assertSame('PG 18 Decremented', $afterDec['title']);
+
         // Pagination, inRandomOrder (RANDOM()), and row locks (FOR UPDATE / FOR SHARE) inside transaction
         $page = DB::table('omniphp_pg_test.articles')->orderBy('id', 'ASC')->paginate(1, 2);
         self::assertCount(2, $page['data']);
