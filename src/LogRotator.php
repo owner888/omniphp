@@ -37,6 +37,9 @@ class LogRotator
         'stdout.log',             // server.php daemon 模式 stdout/stderr 重定向
         'worker_stdout.log',      // worker.php daemon 模式同上
         'madelineproto.log',      // MadelineProto 独立 daemon 日志
+        'madelineproto_bot.log',  // MadelineProto Bot 进程日志
+        'tg_client.log',          // tg_client daemon 业务日志
+        'tg_client_bot.log',      // tg_client_bot 进程日志
         'crash-fallback.log',     // bootstrap 全局错误兜底
     ];
 
