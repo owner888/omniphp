@@ -352,6 +352,24 @@ final class AsyncPostgresTest extends TestCase
             self::assertSame($id1, $locked['id']);
             $shared = DB::table('omniphp_pg_test.articles')->where('id', $id1)->sharedLock()->first();
             self::assertSame($id1, $shared['id']);
+
+            // Nested DB::transaction() via SAVEPOINT: commit inner + rollback failed inner without aborting outer
+            $nestedVal = DB::transaction(static fn () => (int) DB::scalar('SELECT 123'));
+            self::assertSame(123, $nestedVal);
+            try {
+                DB::transaction(static function (): void {
+                    DB::table('omniphp_pg_test.articles')->insert([
+                        'slug' => 'rolled-back-nested',
+                        'title' => 'Should rollback',
+                        'views' => 0,
+                        'published' => false,
+                    ]);
+                    throw new \RuntimeException('abort inner savepoint');
+                });
+            } catch (\RuntimeException) {
+                // Expected inner rollback
+            }
+            self::assertTrue(DB::table('omniphp_pg_test.articles')->where('slug', 'rolled-back-nested')->doesntExist());
         });
 
         // Soft delete + truncate RESTART IDENTITY

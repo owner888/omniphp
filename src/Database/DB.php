@@ -196,8 +196,12 @@ class DB
      */
     public static function inTransaction(): bool
     {
-        if (self::$pdo instanceof AsyncMysqlPdo || self::$pdo instanceof AsyncPostgresPdo) {
-            return self::$pdo->inTransaction();
+        if (self::$pdo !== null) {
+            try {
+                return self::$pdo->inTransaction();
+            } catch (\Throwable) {
+                return self::$inTransaction;
+            }
         }
         return self::$inTransaction;
     }
@@ -473,6 +477,25 @@ class DB
      */
     public static function transaction(callable $callback, int $attempts = 1): mixed
     {
+        // Laravel 兼容：外层已在事务中时使用 SQL SAVEPOINT 实现嵌套事务（PG / MySQL / SQLite 通用）
+        if (self::inTransaction()) {
+            $pdo = self::connection();
+            $savepoint = 'omniphp_sp_' . bin2hex(random_bytes(4));
+            $pdo->exec("SAVEPOINT {$savepoint}");
+            try {
+                $result = $callback();
+                $pdo->exec("RELEASE SAVEPOINT {$savepoint}");
+                return $result;
+            } catch (\Throwable $e) {
+                try {
+                    $pdo->exec("ROLLBACK TO SAVEPOINT {$savepoint}");
+                } catch (\Throwable) {
+                    // 连接已断开时无需回滚 savepoint
+                }
+                throw $e;
+            }
+        }
+
         for ($attempt = 0; $attempt <= $attempts; $attempt++) {
             self::beginTransaction();
             
@@ -491,7 +514,7 @@ class DB
                 }
                 
                 throw $e;
-            } catch (\Exception $e) {
+            } catch (\Throwable $e) {
                 self::rollBack();
                 throw $e;
             }
