@@ -13,9 +13,17 @@ use Owner888\Async\Async;
  */
 final class ClientLoop
 {
+    private static ?bool $foreignFiber = null;
+
+    public static function useForeignFiber(bool $enabled = true): void
+    {
+        self::$foreignFiber = $enabled;
+    }
+
     public static function run(Closure $callback): mixed
     {
-        if (Fiber::getCurrent() !== null) {
+        $foreign = self::$foreignFiber ?? (getenv('OMNIPHP_FOREIGN_FIBER') === '1');
+        if (!$foreign && Fiber::getCurrent() !== null) {
             return $callback();
         }
 
