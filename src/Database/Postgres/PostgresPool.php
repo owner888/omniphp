@@ -46,7 +46,17 @@ final class PostgresPool
             $now = microtime(true);
             while ($this->idle !== []) {
                 $conn = array_pop($this->idle);
-                if (!$conn->isIdle() || ($now - $conn->lastUsedAt()) > $this->config->idleTimeout) {
+                if ($conn->isClosed()) {
+                    $this->activeCount = max(0, $this->activeCount - 1);
+                    continue;
+                }
+                $idleSeconds = $now - $conn->lastUsedAt();
+                // Recently released (<1s) connections were already verified idle by release();
+                // skip redundant pg_connection_status + pg_transaction_status C calls on hot paths.
+                if ($idleSeconds < 1.0) {
+                    return $conn;
+                }
+                if ($idleSeconds > $this->config->idleTimeout || !$conn->isIdle()) {
                     $conn->close();
                     $this->activeCount = max(0, $this->activeCount - 1);
                     continue;

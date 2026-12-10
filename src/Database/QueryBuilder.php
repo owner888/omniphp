@@ -42,10 +42,10 @@ class QueryBuilder
     private ?string $lock = null;
     private ?string $lastExecutedSql = null;
     
-    public function __construct(PDO $pdo, string $table)
+    public function __construct(PDO $pdo, string $table, ?string $driver = null)
     {
         $this->pdo = $pdo;
-        $this->driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
+        $this->driver = $driver ?? (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         $this->table = $this->escapeTableExpr($table);
     }
 
@@ -1129,7 +1129,13 @@ class QueryBuilder
             $start = microtime(true);
             $sql = $this->buildSelectSql();
             $this->lastExecutedSql = $sql;
-            [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+            if ($this->bindings === [] && !str_contains($sql, '??')) {
+                $pgSql = $sql;
+                $positional = [];
+                $positionalTypes = [];
+            } else {
+                [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+            }
             try {
                 $rows = $this->pdo->runQuery($pgSql, $positional, $positionalTypes)->rows;
                 DB::logQuery($sql, $this->bindings, microtime(true) - $start);

@@ -200,6 +200,11 @@ class AsyncPostgresStatement extends PDOStatement
             if (!str_contains($sql, '??')) {
                 return [$sql, [], []];
             }
+        } elseif ($types === [] && array_is_list($params) && isset(self::$positionalSqlCache[$sql])) {
+            [$cachedSql, $expectedCount] = self::$positionalSqlCache[$sql];
+            if (count($params) === $expectedCount) {
+                return [$cachedSql, $params, []];
+            }
         }
 
         // Determine whether named parameters are supplied

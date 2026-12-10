@@ -154,6 +154,7 @@ final class PostgresConnection
         ?float $timeout = null,
         ?AbortSignal $signal = null,
         array $paramTypes = [],
+        bool $captureInsertId = true,
     ): PostgresResult {
         $handle = $this->requireOpenHandle();
         $socket = $this->socket;
@@ -207,22 +208,48 @@ final class PostgresConnection
                     }
                     throw self::makePdoException('08006', $err);
                 }
-                $results = $this->awaitResults($handle, $socket, $deadline, $effectiveTimeout, $signal);
+                $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
+                $res = @pg_get_result($handle);
+                while (@pg_get_result($handle) !== false) {
+                    // drain any trailing frames
+                }
                 $this->dirty = false;
                 $this->lastUsedAt = microtime(true);
 
-                // Transparently recover if schema DDL invalidated a cached plan (0A000) or statement disappeared (26000)
-                if ($this->shouldEvictPreparedPlan($handle, $results)) {
-                    unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
-                    return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal);
+                if (!$res instanceof PgResult) {
+                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                        $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+                        $this->close();
+                        throw self::makePdoException('08006', $err);
+                    }
+                    return new PostgresResult();
                 }
 
-                $lastSuccess = $this->assertNoResultErrors($handle, $results);
-                return $lastSuccess instanceof PgResult ? $this->decodeResult($lastSuccess, $stmtName) : new PostgresResult();
+                $status = pg_result_status($res);
+                if ($status === PGSQL_TUPLES_OK || $status === PGSQL_COMMAND_OK) {
+                    return $this->decodeResult($res, $stmtName, $captureInsertId);
+                }
+
+                if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
+                    $sqlState = (string) (pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: 'HY000');
+                    if (($sqlState === '0A000' || $sqlState === '26000') && @pg_transaction_status($handle) !== PGSQL_TRANSACTION_INERROR) {
+                        unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
+                        return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, $captureInsertId);
+                    }
+                    $primary = (string) (pg_result_error_field($res, PGSQL_DIAG_MESSAGE_PRIMARY) ?: pg_result_error($res) ?: 'PostgreSQL query error');
+                    $detail = pg_result_error_field($res, PGSQL_DIAG_MESSAGE_DETAIL);
+                    $fullMsg = "SQLSTATE[{$sqlState}]: {$primary}" . ($detail ? " ({$detail})" : '');
+                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                        $this->close();
+                    }
+                    throw self::makePdoException($sqlState, $fullMsg);
+                }
+
+                return $this->decodeResult($res, $stmtName, $captureInsertId);
             }
         }
 
-        return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal);
+        return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, $captureInsertId);
     }
 
     /**
@@ -237,6 +264,7 @@ final class PostgresConnection
         float $deadline,
         float $effectiveTimeout,
         ?AbortSignal $signal,
+        bool $captureInsertId = true,
     ): PostgresResult {
         $this->dirty = true;
         $sent = $encoded === []
@@ -256,20 +284,21 @@ final class PostgresConnection
         $this->lastUsedAt = microtime(true);
 
         $lastSuccess = $this->assertNoResultErrors($handle, $results);
-        return $lastSuccess instanceof PgResult ? $this->decodeResult($lastSuccess) : new PostgresResult();
+        return $lastSuccess instanceof PgResult ? $this->decodeResult($lastSuccess, null, $captureInsertId) : new PostgresResult();
     }
 
     /**
+     * Suspend cooperatively until the libpq connection is no longer busy.
+     *
      * @param resource $socket
-     * @return list<PgResult>
      */
-    private function awaitResults(
+    private function waitUntilReady(
         PgHandle $handle,
         mixed $socket,
         float $deadline,
         float $effectiveTimeout,
         ?AbortSignal $signal,
-    ): array {
+    ): void {
         try {
             while (pg_connection_busy($handle)) {
                 $remaining = $deadline - microtime(true);
@@ -299,6 +328,20 @@ final class PostgresConnection
             $this->cancelAndDrain($handle);
             throw self::makePdoException('57014', 'PostgreSQL query canceled: ' . $e->getMessage(), $e);
         }
+    }
+
+    /**
+     * @param resource $socket
+     * @return list<PgResult>
+     */
+    private function awaitResults(
+        PgHandle $handle,
+        mixed $socket,
+        float $deadline,
+        float $effectiveTimeout,
+        ?AbortSignal $signal,
+    ): array {
+        $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
 
         $results = [];
         while (($res = @pg_get_result($handle)) instanceof PgResult) {
@@ -378,6 +421,11 @@ final class PostgresConnection
         }
         $this->query('SELECT 1', [], min(5.0, $this->config->connectTimeout));
         return true;
+    }
+
+    public function isClosed(): bool
+    {
+        return $this->closed || !$this->handle instanceof PgHandle;
     }
 
     public function isAlive(): bool
@@ -471,6 +519,24 @@ final class PostgresConnection
     private function encodeParams(PgHandle $handle, array $params, array $paramTypes): array
     {
         $encoded = [];
+        if ($paramTypes === []) {
+            foreach ($params as $value) {
+                if (is_int($value) || is_string($value) || is_float($value)) {
+                    $encoded[] = (string) $value;
+                } elseif ($value === null) {
+                    $encoded[] = null;
+                } elseif (is_bool($value)) {
+                    $encoded[] = $value ? 't' : 'f';
+                } elseif (is_resource($value)) {
+                    $bin = stream_get_contents($value);
+                    $encoded[] = $bin === false ? null : pg_escape_bytea($handle, $bin);
+                } else {
+                    $encoded[] = (string) $value;
+                }
+            }
+            return $encoded;
+        }
+
         foreach ($params as $idx => $value) {
             $hint = $paramTypes[$idx] ?? null;
 
@@ -500,7 +566,7 @@ final class PostgresConnection
         return $encoded;
     }
 
-    private function decodeResult(PgResult $res, ?string $stmtName = null): PostgresResult
+    private function decodeResult(PgResult $res, ?string $stmtName = null, bool $captureInsertId = true): PostgresResult
     {
         $numFields = pg_num_fields($res);
         $affected = pg_affected_rows($res);
@@ -621,9 +687,9 @@ final class PostgresConnection
             }
         }
 
-        // Capture RETURNING id (single-row INSERT ... RETURNING id or single scalar column)
+        // Capture RETURNING id (only needed for INSERT ... RETURNING id or explicit direct queries)
         $lastInsertId = null;
-        if ($numRows > 0 && $rows !== []) {
+        if ($captureInsertId && $numRows > 0 && $rows !== []) {
             $lastRow = $rows[$numRows - 1];
             if (array_key_exists('id', $lastRow) && $lastRow['id'] !== null && is_scalar($lastRow['id'])) {
                 $lastInsertId = (string) $lastRow['id'];

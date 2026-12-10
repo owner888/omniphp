@@ -18,6 +18,7 @@ use OmniPHP\Logger;
 class DB
 {
     protected static ?PDO $pdo = null;
+    protected static ?string $defaultDriver = null;
     protected static array $config = [];
     
     /** @var bool 是否在事务中 */
@@ -78,6 +79,7 @@ class DB
 
         self::$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         self::$pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+        self::$defaultDriver = (string) self::$pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
     }
     
     /**
@@ -258,6 +260,7 @@ class DB
             }
             
             Logger::debug("[DB] reconnected successfully");
+            self::$defaultDriver = (string) self::$pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         } catch (\PDOException $e) {
             Logger::error("[DB] Reconnect failed: " . $e->getMessage());
             throw $e;
@@ -346,7 +349,7 @@ class DB
     {
         $prefix = self::$config['prefix'] ?? '';
         $fullTable = ($prefix !== '' && !str_starts_with($table, $prefix)) ? $prefix . $table : $table;
-        return new QueryBuilder(self::connection(), $fullTable);
+        return new QueryBuilder(self::connection(), $fullTable, self::$defaultDriver);
     }
     
     /**

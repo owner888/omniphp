@@ -111,20 +111,24 @@ class AsyncPostgresPdo extends PDO
         // Zero-closure fast path when already executing inside a Fiber
         if (!ClientLoop::isForeignFiber() && Fiber::getCurrent() !== null) {
             if ($txConn !== null) {
-                $result = $txConn->query($sql, $params, $timeout, $signal, $paramTypes);
-                if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
-                    $capturedInsertId = $result->lastInsertId;
-                } elseif ($isInsert && $result->affectedRows > 0) {
-                    $capturedInsertId = self::fetchLastVal($txConn, true, $timeout, $signal);
+                $result = $txConn->query($sql, $params, $timeout, $signal, $paramTypes, $isInsert);
+                if ($isInsert) {
+                    if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
+                        $capturedInsertId = $result->lastInsertId;
+                    } elseif ($result->affectedRows > 0) {
+                        $capturedInsertId = self::fetchLastVal($txConn, true, $timeout, $signal);
+                    }
                 }
             } else {
                 $conn = $this->pool->acquire($signal);
                 try {
-                    $result = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
-                    if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
-                        $capturedInsertId = $result->lastInsertId;
-                    } elseif ($isInsert && $result->affectedRows > 0) {
-                        $capturedInsertId = self::fetchLastVal($conn, false, $timeout, $signal);
+                    $result = $conn->query($sql, $params, $timeout, $signal, $paramTypes, $isInsert);
+                    if ($isInsert) {
+                        if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
+                            $capturedInsertId = $result->lastInsertId;
+                        } elseif ($result->affectedRows > 0) {
+                            $capturedInsertId = self::fetchLastVal($conn, false, $timeout, $signal);
+                        }
                     }
                 } finally {
                     $this->pool->release($conn);
@@ -133,11 +137,13 @@ class AsyncPostgresPdo extends PDO
         } else {
             $result = ClientLoop::run(function () use ($txConn, $sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
                 $exec = static function (PostgresConnection $conn, bool $inTx) use ($sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
-                    $res = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
-                    if ($res->lastInsertId !== null && $res->lastInsertId !== '') {
-                        $capturedInsertId = $res->lastInsertId;
-                    } elseif ($isInsert && $res->affectedRows > 0) {
-                        $capturedInsertId = self::fetchLastVal($conn, $inTx, $timeout, $signal);
+                    $res = $conn->query($sql, $params, $timeout, $signal, $paramTypes, $isInsert);
+                    if ($isInsert) {
+                        if ($res->lastInsertId !== null && $res->lastInsertId !== '') {
+                            $capturedInsertId = $res->lastInsertId;
+                        } elseif ($res->affectedRows > 0) {
+                            $capturedInsertId = self::fetchLastVal($conn, $inTx, $timeout, $signal);
+                        }
                     }
                     return $res;
                 };
