@@ -9,6 +9,7 @@ use OmniPHP\Http\Context;
 use OmniPHP\Http\FiberKernel;
 use OmniPHP\Http\Middlewares\CorsMiddleware;
 use OmniPHP\Http\Middlewares\ResponseMiddleware;
+use OmniPHP\Http\RequestLogger;
 use OmniPHP\Http\Router;
 use OmniPHP\Http\StreamedResponse;
 use Owner888\Async\Async;
@@ -33,6 +34,9 @@ final class FiberKernelTest extends TestCase
 
     protected function tearDown(): void
     {
+        RequestLogger::enable();
+        Context::setPrettyJson(false);
+        Context::setStripNulls(true);
         Router::clear();
         foreach (glob($this->tempDir . '/*') ?: [] as $f) {
             if (is_file($f)) {
@@ -231,6 +235,49 @@ final class FiberKernelTest extends TestCase
                 $serveFuture->await();
             }
         });
+    }
+
+    public function testRequestLoggerToggleAndJsonFormattingControls(): void
+    {
+        Router::get('/compact', static function (Context $ctx): void {
+            $ctx->json(['ok' => true, 'keep_null' => null]);
+        });
+
+        RequestLogger::disable();
+        self::assertFalse(RequestLogger::isEnabled());
+        Context::setPrettyJson(false);
+        Context::setStripNulls(true);
+
+        $sink = null;
+        $writer = Context::createMemoryWriter($sink);
+        $req = Context::createRequest('GET', '/compact');
+
+        ob_start();
+        FiberKernel::handle($req, $writer);
+        $stdout = ob_get_clean();
+        self::assertSame('', $stdout, 'RequestLogger::disable() must suppress access log stdout');
+
+        rewind($sink);
+        $raw = (string) stream_get_contents($sink);
+        [, $body] = explode("\r\n\r\n", $raw, 2);
+        self::assertSame('{"ok":true}', $body);
+
+        // Disabling stripNulls preserves null fields; enabling prettyJson formats with newlines
+        Context::setStripNulls(false);
+        Context::setPrettyJson(true);
+
+        $sink2 = null;
+        $writer2 = Context::createMemoryWriter($sink2);
+        ob_start();
+        FiberKernel::handle($req, $writer2);
+        $stdout2 = ob_get_clean();
+        self::assertSame('', $stdout2);
+
+        rewind($sink2);
+        $raw2 = (string) stream_get_contents($sink2);
+        [, $body2] = explode("\r\n\r\n", $raw2, 2);
+        self::assertStringContainsString("\n", $body2);
+        self::assertSame(['ok' => true, 'keep_null' => null], json_decode($body2, true));
     }
 
     /** @return array{head: string, body: string} */

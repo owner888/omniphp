@@ -72,7 +72,7 @@ final class FiberServerTest extends TestCase
                         $raw .= $chunk;
                     }
                     self::assertStringContainsString('HTTP/1.1 200 OK', $raw);
-                    self::assertStringContainsString('"status": "up"', $raw);
+                    self::assertStringContainsString('"status":"up"', $raw);
                 } finally {
                     $s->close();
                 }
@@ -160,7 +160,7 @@ PHP;
             fwrite($sock, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             $raw = (string) stream_get_contents($sock);
             fclose($sock);
-            self::assertStringContainsString('"pong": true', $raw);
+            self::assertStringContainsString('"pong":true', $raw);
 
             [$reloadExit] = $exec('php ' . escapeshellarg($script) . ' reload');
             self::assertSame(0, $reloadExit);
@@ -291,7 +291,7 @@ PHP;
             fwrite($sock, "GET /api/ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
             $raw = (string) stream_get_contents($sock);
             fclose($sock);
-            self::assertStringContainsString('"service": "AI-HTTP-Server"', $raw);
+            self::assertStringContainsString('"service":"AI-HTTP-Server"', $raw);
 
             // 4. Dedicated WebSocket service responds via owner888/php-http WebSocket client
             Async::run(static function () use ($wsPort): void {

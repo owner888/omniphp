@@ -20,7 +20,8 @@ final class FiberKernel
 {
     public static function handle(ServerRequest $request, ResponseWriter $writer): void
     {
-        $startTime = RequestLogger::start($request);
+        $logEnabled = RequestLogger::isEnabled();
+        $startTime = $logEnabled ? microtime(true) : 0.0;
 
         try {
             $result = Router::dispatch($writer, $request);
@@ -29,30 +30,38 @@ final class FiberKernel
                 if (!$writer->isFinished() && $writer->headersSent()) {
                     $writer->end();
                 }
-                RequestLogger::end($request, 200, $startTime, $writer);
+                if ($logEnabled) {
+                    RequestLogger::end($request, 200, $startTime, $writer);
+                }
                 return;
             }
 
             if ($result instanceof StreamedResponse) {
                 $result->send($writer);
-                RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
+                if ($logEnabled) {
+                    RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
+                }
                 return;
             }
 
             if ($result instanceof Response) {
                 self::writeResponse($writer, $result);
-                RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
+                if ($logEnabled) {
+                    RequestLogger::end($request, $result->getStatusCode(), $startTime, $writer);
+                }
                 return;
             }
 
             $statusCode = (is_array($result) && isset($result['error'])) ? 404 : 200;
-            $payload = is_array($result) ? Context::stripNulls($result) : $result;
+            $payload = is_array($result) ? Context::prepareJsonPayload($result) : $result;
             $writer->send(
-                json_encode($payload, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT | JSON_THROW_ON_ERROR),
+                json_encode($payload, Context::jsonEncodeFlags() | JSON_THROW_ON_ERROR),
                 $statusCode,
                 ['Content-Type' => 'application/json; charset=utf-8'],
             );
-            RequestLogger::end($request, $statusCode, $startTime, $writer);
+            if ($logEnabled) {
+                RequestLogger::end($request, $statusCode, $startTime, $writer);
+            }
         } catch (Throwable $e) {
             Logger::error('[FiberKernel] Unhandled ' . $e::class . ': ' . $e->getMessage(), [
                 'path' => $request->path,
@@ -65,7 +74,9 @@ final class FiberKernel
                     ['Content-Type' => 'application/json; charset=utf-8'],
                 );
             }
-            RequestLogger::end($request, 500, $startTime, $writer);
+            if ($logEnabled) {
+                RequestLogger::end($request, 500, $startTime, $writer);
+            }
         }
     }
 

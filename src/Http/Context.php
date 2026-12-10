@@ -338,14 +338,51 @@ class Context
     // 响应方法
     // ===================================
 
+    private const JSON_HEADERS = ['Content-Type' => 'application/json; charset=utf-8'];
+
+    private static bool $prettyJson = false;
+    private static bool $stripNullsEnabled = true;
+
+    public static function setPrettyJson(bool $enabled): void
+    {
+        self::$prettyJson = $enabled;
+    }
+
+    public static function isPrettyJson(): bool
+    {
+        return self::$prettyJson;
+    }
+
+    public static function setStripNulls(bool $enabled): void
+    {
+        self::$stripNullsEnabled = $enabled;
+    }
+
+    public static function isStripNullsEnabled(): bool
+    {
+        return self::$stripNullsEnabled;
+    }
+
+    public static function jsonEncodeFlags(): int
+    {
+        return self::$prettyJson
+            ? (JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT)
+            : JSON_UNESCAPED_UNICODE;
+    }
+
+    /** @param array<mixed> $data @return array<mixed> */
+    public static function prepareJsonPayload(array $data): array
+    {
+        return self::$stripNullsEnabled ? self::stripNulls($data) : $data;
+    }
+
     public function json(array $data, int $status = 200, array $headers = []): void
     {
+        $payload = self::$stripNullsEnabled ? self::stripNulls($data) : $data;
         $this->send(
             $status,
-            array_merge([
-                'Content-Type' => 'application/json; charset=utf-8',
-            ], $headers),
-            json_encode(self::stripNulls($data), JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT),
+            $headers === [] ? self::JSON_HEADERS : array_merge(self::JSON_HEADERS, $headers),
+            (string) json_encode($payload, self::jsonEncodeFlags()),
         );
     }
 
@@ -357,7 +394,7 @@ class Context
                 continue;
             }
             if (is_array($value)) {
-                $result[$key] = empty($value) ? $value : self::stripNulls($value);
+                $result[$key] = $value === [] ? $value : self::stripNulls($value);
             } else {
                 $result[$key] = $value;
             }

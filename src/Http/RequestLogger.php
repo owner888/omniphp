@@ -28,14 +28,49 @@ class RequestLogger
     private const COLOR_WHITE = "\033[97m";
     private const COLOR_BLUE = "\033[34m";
     
+    /** @var ?bool null 表示读取环境变量 OMNIPHP_ACCESS_LOG（默认开启） */
+    private static ?bool $enabled = null;
+
+    public static function enable(): void
+    {
+        self::$enabled = true;
+    }
+
+    public static function disable(): void
+    {
+        self::$enabled = false;
+    }
+
+    public static function setEnabled(bool $enabled): void
+    {
+        self::$enabled = $enabled;
+    }
+
+    public static function isEnabled(): bool
+    {
+        if (self::$enabled !== null) {
+            return self::$enabled;
+        }
+        $env = getenv('OMNIPHP_ACCESS_LOG');
+        if ($env === false || $env === '') {
+            self::$enabled = true;
+            return true;
+        }
+        self::$enabled = !in_array(strtolower(trim($env)), ['0', 'false', 'off', 'no'], true);
+        return self::$enabled;
+    }
+
     /**
      * 记录请求开始
      * 
-     * @param Request $request HTTP 请求对象
+     * @param ServerRequest $request HTTP 请求对象
      * @return float 开始时间（微秒）
      */
     public static function start(ServerRequest $request): float
     {
+        if (!self::isEnabled()) {
+            return 0.0;
+        }
         return microtime(true);
     }
     
@@ -44,6 +79,9 @@ class RequestLogger
      */
     public static function end(ServerRequest $request, int $statusCode, float $startTime, ?ResponseWriter $writer = null): void
     {
+        if (!self::isEnabled()) {
+            return;
+        }
         $endTime = microtime(true);
         $duration = ($endTime - $startTime) * 1000; // 转换为毫秒
         
