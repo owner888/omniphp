@@ -42,11 +42,34 @@ class QueryBuilder
     private ?string $lock = null;
     private ?string $lastExecutedSql = null;
     
+    /** @var array<string, array<string, string>> Driver-scoped table expression cache */
+    private static array $tableExprCache = [];
+    /** @var array<string, array<string, string>> Driver-scoped column expression cache */
+    private static array $colExprCache = [];
+
     public function __construct(PDO $pdo, string $table, ?string $driver = null)
     {
         $this->pdo = $pdo;
         $this->driver = $driver ?? (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        $this->table = $this->escapeTableExpr($table);
+        $this->table = self::$tableExprCache[$this->driver][$table] ?? $this->cacheTableExpr($table);
+    }
+
+    private function cacheTableExpr(string $expr): string
+    {
+        $escaped = $this->escapeTableExpr($expr);
+        if (count(self::$tableExprCache[$this->driver] ?? []) < 512) {
+            self::$tableExprCache[$this->driver][$expr] = $escaped;
+        }
+        return $escaped;
+    }
+
+    private function cacheColumnExpr(string $expr): string
+    {
+        $escaped = $this->escapeColumnExpr($expr);
+        if (count(self::$colExprCache[$this->driver] ?? []) < 512) {
+            self::$colExprCache[$this->driver][$expr] = $escaped;
+        }
+        return $escaped;
     }
 
     /**
@@ -92,13 +115,15 @@ class QueryBuilder
     public function select(array|string ...$columns): self
     {
         $escaped = [];
+        $driver = $this->driver;
         foreach ($columns as $col) {
-            if (is_array($col)) {
-                foreach ($col as $c) {
-                    $escaped[] = $this->escapeColumnExpr((string) $c);
-                }
+            if (is_string($col)) {
+                $escaped[] = self::$colExprCache[$driver][$col] ?? $this->cacheColumnExpr($col);
             } else {
-                $escaped[] = $this->escapeColumnExpr($col);
+                foreach ($col as $c) {
+                    $cs = (string) $c;
+                    $escaped[] = self::$colExprCache[$driver][$cs] ?? $this->cacheColumnExpr($cs);
+                }
             }
         }
         $this->select = $escaped === [] ? ['*'] : $escaped;
@@ -206,10 +231,9 @@ class QueryBuilder
     {
         if (empty($this->forceIndex)) return '';
 
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         $escapedName = $this->escapeId($this->forceIndex);
 
-        return match ($driver) {
+        return match ($this->driver) {
             'mysql'  => ' FORCE INDEX (' . $escapedName . ')',
             'sqlite' => ' INDEXED BY ' . $escapedName,
             default  => '',   // pgsql 等无原生 hint 的 driver: silently skip
@@ -346,11 +370,50 @@ class QueryBuilder
      */
     public function where(string|array|\Closure $column, mixed $operator = null, mixed $value = null, string $boolean = 'and'): self
     {
-        $type = strtoupper($boolean) === 'OR' ? 'OR' : 'AND';
+        $type = ($boolean === 'and' || $boolean === 'AND') ? 'AND' : (strtoupper($boolean) === 'OR' ? 'OR' : 'AND');
+
+        // Fast path: most common string column call (->where('id', $id) or ->where('age', '>', 18))
+        if (is_string($column)) {
+            $opValidated = false;
+            if ($value === null && func_num_args() === 2) {
+                $value = $operator;
+                $operator = '=';
+                $opValidated = true;
+            } elseif ($value === null && !isset(self::ALLOWED_OPERATORS[$operator]) && !in_array(strtoupper((string) $operator), ['=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE', 'IS', 'IS NOT'], true)) {
+                $value = $operator;
+                $operator = '=';
+                $opValidated = true;
+            }
+
+            if ($value === null) {
+                return $this->whereNull($column, $boolean, $operator === '!=' || $operator === '<>');
+            }
+
+            if (is_object($value) && ($value instanceof QueryBuilder || $value instanceof \Closure)) {
+                $sub = $this->resolveSubQuery($value);
+                $op = $opValidated ? '=' : $this->validateOperator((string) $operator);
+                $col = self::$colExprCache[$this->driver][$column] ?? $this->cacheColumnExpr($column);
+                $this->where[] = [
+                    'type' => $type,
+                    'raw' => true,
+                    'expression' => "{$col} {$op} ({$sub['sql']})",
+                    'bindings' => $sub['bindings'],
+                ];
+                return $this;
+            }
+
+            $this->where[] = [
+                'type' => $type,
+                'column' => self::$colExprCache[$this->driver][$column] ?? $this->cacheColumnExpr($column),
+                'operator' => $opValidated ? '=' : $this->validateOperator((string) $operator),
+                'value' => $value,
+            ];
+            return $this;
+        }
 
         // 用法5: Closure 分组条件 → AND/OR (...)
         if ($column instanceof \Closure) {
-            $sub = new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table)));
+            $sub = new self($this->pdo, trim(str_replace(['`', '"'], '', $this->table)), $this->driver);
             $column($sub);
             if (!empty($sub->where)) {
                 $this->where[] = [
@@ -360,9 +423,9 @@ class QueryBuilder
             }
             return $this;
         }
-        
+
         // 用法3: 二维数组 [['name', 'test'], ['age', '>', 18]]
-        if (is_array($column) && isset($column[0]) && is_array($column[0])) {
+        if (isset($column[0]) && is_array($column[0])) {
             foreach ($column as $condition) {
                 if (count($condition) === 2) {
                     $this->where($condition[0], '=', $condition[1], $boolean);
@@ -372,48 +435,11 @@ class QueryBuilder
             }
             return $this;
         }
-        
+
         // 用法4: 关联数组 ['name' => 'test', 'status' => 1]
-        if (is_array($column)) {
-            foreach ($column as $key => $val) {
-                $this->where((string) $key, '=', $val, $boolean);
-            }
-            return $this;
+        foreach ($column as $key => $val) {
+            $this->where((string) $key, '=', $val, $boolean);
         }
-        
-        // 用法1/2: 字符串列名
-        if ($value === null && func_num_args() === 2) {
-            $value = $operator;
-            $operator = '=';
-        } elseif ($value === null && !in_array(strtoupper((string) $operator), ['=', '!=', '<>', '<', '>', '<=', '>=', 'LIKE', 'NOT LIKE', 'ILIKE', 'NOT ILIKE', 'IS', 'IS NOT'], true)) {
-            $value = $operator;
-            $operator = '=';
-        }
-
-        // Laravel 兼容：value 为子查询 QueryBuilder / Closure 时自动展开为 col op (SELECT ...)
-        if ($value instanceof QueryBuilder || $value instanceof \Closure) {
-            $sub = $this->resolveSubQuery($value);
-            $op = $this->validateOperator((string) $operator);
-            $this->where[] = [
-                'type' => $type,
-                'raw' => true,
-                'expression' => $this->escapeColumn($column) . " {$op} ({$sub['sql']})",
-                'bindings' => $sub['bindings'],
-            ];
-            return $this;
-        }
-
-        if ($value === null) {
-            return $this->whereNull($column, $boolean, in_array((string) $operator, ['!=', '<>'], true));
-        }
-        
-        $this->where[] = [
-            'type' => $type,
-            'column' => $this->escapeColumn($column),
-            'operator' => $this->validateOperator((string) $operator),
-            'value' => $value,
-        ];
-        
         return $this;
     }
     
@@ -940,12 +966,16 @@ class QueryBuilder
     public function orderBy(string $column, string $direction = 'asc'): self
     {
         // 验证排序方向，防止注入
-        $direction = strtoupper($direction);
-        if (!in_array($direction, ['ASC', 'DESC'])) {
-            $direction = 'ASC';
+        if ($direction === 'asc' || $direction === 'ASC') {
+            $dir = 'ASC';
+        } elseif ($direction === 'desc' || $direction === 'DESC') {
+            $dir = 'DESC';
+        } else {
+            $upper = strtoupper($direction);
+            $dir = ($upper === 'DESC') ? 'DESC' : 'ASC';
         }
-        
-        $this->orderBy[] = [$this->escapeColumn($column), $direction];
+
+        $this->orderBy[] = [self::$colExprCache[$this->driver][$column] ?? $this->cacheColumnExpr($column), $dir];
         return $this;
     }
 
@@ -969,8 +999,7 @@ class QueryBuilder
      */
     public function inRandomOrder(string|int $seed = ''): self
     {
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        if ($driver === 'mysql') {
+        if ($this->driver === 'mysql') {
             $expr = ($seed !== '' && is_numeric($seed)) ? 'RAND(' . (int) $seed . ')' : 'RAND()';
             return $this->orderByRaw($expr);
         }
@@ -1119,12 +1148,11 @@ class QueryBuilder
      */
     public function get(array|string $columns = ['*']): array
     {
-        $cols = is_array($columns) ? $columns : [$columns];
-        if ($cols !== ['*'] && $this->select === ['*']) {
-            $this->select($cols);
+        if ($columns !== ['*'] && $this->select === ['*']) {
+            $this->select(is_array($columns) ? $columns : [$columns]);
         }
 
-        // Fast path for native async PostgreSQL driver: skip closure + AsyncPostgresStatement allocation
+        // Fast path for native async PostgreSQL driver: skip closure, AsyncPostgresStatement, and PostgresResult allocation
         if ($this->pdo instanceof AsyncPostgresPdo) {
             $start = microtime(true);
             $sql = $this->buildSelectSql();
@@ -1134,10 +1162,17 @@ class QueryBuilder
                 $positional = [];
                 $positionalTypes = [];
             } else {
-                [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+                $cachedSql = AsyncPostgresStatement::lookupPositionalSql($sql, $this->bindings);
+                if ($cachedSql !== null) {
+                    $pgSql = $cachedSql;
+                    $positional = $this->bindings;
+                    $positionalTypes = [];
+                } else {
+                    [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+                }
             }
             try {
-                $rows = $this->pdo->runQuery($pgSql, $positional, $positionalTypes)->rows;
+                $rows = $this->pdo->runQueryRows($pgSql, $positional, $positionalTypes, null, null, $start);
                 DB::logQuery($sql, $this->bindings, microtime(true) - $start);
                 return $rows;
             } catch (\PDOException $e) {
@@ -1148,7 +1183,7 @@ class QueryBuilder
                     $this->pdo = DB::connection();
                     $start = microtime(true);
                     $rows = $this->pdo instanceof AsyncPostgresPdo
-                        ? $this->pdo->runQuery($pgSql, $positional, $positionalTypes)->rows
+                        ? $this->pdo->runQueryRows($pgSql, $positional, $positionalTypes, null, null, $start)
                         : (function () use ($sql): array {
                             $stmt = $this->pdo->prepare($sql);
                             $stmt->execute($this->bindings);
@@ -2078,11 +2113,7 @@ class QueryBuilder
 
     private function buildLockSql(): string
     {
-        if ($this->lock === null) {
-            return '';
-        }
-        $driver = $this->pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
-        if ($driver === 'sqlite') {
+        if ($this->lock === null || $this->driver === 'sqlite') {
             return '';
         }
         return match ($this->lock) {
@@ -2207,7 +2238,11 @@ class QueryBuilder
 
         if (count($this->orderBy) === 1) {
             $o = $this->orderBy[0];
-            $dir = trim((string) $o[1]);
+            $rawDir = (string) $o[1];
+            if ($rawDir === 'ASC' || $rawDir === 'DESC') {
+                return " ORDER BY {$o[0]} {$rawDir}";
+            }
+            $dir = trim($rawDir);
             return $dir === '' ? " ORDER BY {$o[0]}" : " ORDER BY {$o[0]} {$dir}";
         }
 

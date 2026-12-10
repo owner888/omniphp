@@ -34,7 +34,7 @@ final class PostgresPool
         return $this->config;
     }
 
-    public function acquire(?AbortSignal $signal = null): PostgresConnection
+    public function acquire(?AbortSignal $signal = null, ?float $now = null): PostgresConnection
     {
         while (true) {
             if ($this->closed) {
@@ -43,25 +43,27 @@ final class PostgresPool
                 throw $e;
             }
 
-            $now = microtime(true);
-            while ($this->idle !== []) {
-                $conn = array_pop($this->idle);
-                if ($conn->isClosed()) {
-                    $this->activeCount = max(0, $this->activeCount - 1);
-                    continue;
-                }
-                $idleSeconds = $now - $conn->lastUsedAt();
-                // Recently released (<1s) connections were already verified idle by release();
-                // skip redundant pg_connection_status + pg_transaction_status C calls on hot paths.
-                if ($idleSeconds < 1.0) {
+            if ($this->idle !== []) {
+                $checkNow = $now ?? microtime(true);
+                while ($this->idle !== []) {
+                    $conn = array_pop($this->idle);
+                    if ($conn->isClosed()) {
+                        $this->activeCount = max(0, $this->activeCount - 1);
+                        continue;
+                    }
+                    $idleSeconds = $checkNow - $conn->lastUsedAt();
+                    // Recently released (<1s) connections were already verified idle by release();
+                    // skip redundant pg_connection_status + pg_transaction_status C calls on hot paths.
+                    if ($idleSeconds < 1.0) {
+                        return $conn;
+                    }
+                    if ($idleSeconds > $this->config->idleTimeout || !$conn->isIdle()) {
+                        $conn->close();
+                        $this->activeCount = max(0, $this->activeCount - 1);
+                        continue;
+                    }
                     return $conn;
                 }
-                if ($idleSeconds > $this->config->idleTimeout || !$conn->isIdle()) {
-                    $conn->close();
-                    $this->activeCount = max(0, $this->activeCount - 1);
-                    continue;
-                }
-                return $conn;
             }
 
             if ($this->activeCount < $this->config->poolSize) {
@@ -108,9 +110,9 @@ final class PostgresPool
         }
     }
 
-    public function release(PostgresConnection $conn): void
+    public function release(PostgresConnection $conn, bool $trustKnownIdle = false): void
     {
-        if ($this->closed || !$conn->isIdle()) {
+        if ($this->closed || (!($trustKnownIdle && $conn->isKnownIdle()) && !$conn->isIdle())) {
             $conn->close();
             $this->activeCount = max(0, $this->activeCount - 1);
             $this->wakeNextWaiter();

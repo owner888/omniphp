@@ -31,6 +31,7 @@ final class PostgresConnection
     private float $lastUsedAt;
     private bool $closed = false;
     private bool $dirty = false;
+    private bool $knownIdle = false;
     /** @var array<string, string> Per-connection libpq prepared statement cache (sql => stmtName) */
     private array $preparedStatements = [];
     /** @var array<string, array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>, 4: list<string>}> Cached column names & type-split cast lists per stmtName */
@@ -41,6 +42,7 @@ final class PostgresConnection
     /** Persistent libpq socket read watcher + reusable timeout timer (zero kevent/timer churn per query) */
     private ?string $readWatcher = null;
     private ?Scheduler $readWatcherLoop = null;
+    private bool $readLoopIsNative = false;
     private ?Fiber $readFiber = null;
     private ?string $readTimer = null;
     private float $readTimerAt = 0.0;
@@ -142,6 +144,101 @@ final class PostgresConnection
     }
 
     /**
+     * Fast-path SELECT query returning decoded associative rows directly without allocating PostgresResult.
+     *
+     * @param list<mixed> $params
+     * @param array<int, int> $paramTypes
+     * @return list<array<string, mixed>>
+     */
+    public function queryRows(
+        string $sql,
+        array $params = [],
+        ?float $timeout = null,
+        ?AbortSignal $signal = null,
+        array $paramTypes = [],
+        ?float $now = null,
+    ): array {
+        $handle = $this->handle;
+        if ($this->closed || !$handle instanceof PgHandle) {
+            throw self::makePdoException('08006', 'PostgreSQL connection is closed');
+        }
+        $socket = $this->socket;
+        if (!is_resource($socket)) {
+            $this->close();
+            throw self::makePdoException('08006', 'PostgreSQL socket is closed');
+        }
+
+        // Ultra-fast path: already-prepared statement cache hit
+        $stmtName = $this->preparedStatements[$sql] ?? null;
+        if ($stmtName !== null && !$this->dirty) {
+            $effectiveTimeout = $timeout ?? $this->config->queryTimeout;
+            $now ??= microtime(true);
+            $deadline = $now + $effectiveTimeout;
+            if ($params === []) {
+                $encoded = [];
+            } elseif ($paramTypes === [] && count($params) === 1 && (is_int($params[0]) || is_string($params[0]) || is_float($params[0]))) {
+                $encoded = [(string) $params[0]];
+            } else {
+                $encoded = $this->encodeParams($handle, $params, $paramTypes);
+            }
+
+            $this->knownIdle = false;
+            $this->dirty = true;
+            if (!@pg_send_execute($handle, $stmtName, $encoded)) {
+                $err = @pg_last_error($handle) ?: 'Failed to execute prepared PostgreSQL statement';
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException('08006', $err);
+            }
+            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
+            $res = @pg_get_result($handle);
+            while (@pg_get_result($handle) !== false) {
+                // drain trailing frames
+            }
+            $this->dirty = false;
+            $this->lastUsedAt = $now;
+
+            if (!$res instanceof PgResult) {
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+                    $this->close();
+                    throw self::makePdoException('08006', $err);
+                }
+                return [];
+            }
+
+            $status = pg_result_status($res);
+            if ($status === PGSQL_TUPLES_OK) {
+                $this->knownIdle = true;
+                return $this->decodeRowsOnly($res, $stmtName);
+            }
+            if ($status === PGSQL_COMMAND_OK) {
+                $this->knownIdle = true;
+                return [];
+            }
+            if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
+                $sqlState = (string) (pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: 'HY000');
+                if (($sqlState === '0A000' || $sqlState === '26000') && @pg_transaction_status($handle) !== PGSQL_TRANSACTION_INERROR) {
+                    unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
+                    return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, false)->rows;
+                }
+                $primary = (string) (pg_result_error_field($res, PGSQL_DIAG_MESSAGE_PRIMARY) ?: pg_result_error($res) ?: 'PostgreSQL query error');
+                $detail = pg_result_error_field($res, PGSQL_DIAG_MESSAGE_DETAIL);
+                $fullMsg = "SQLSTATE[{$sqlState}]: {$primary}" . ($detail ? " ({$detail})" : '');
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException($sqlState, $fullMsg);
+            }
+
+            return $this->decodeRowsOnly($res, $stmtName);
+        }
+
+        return $this->query($sql, $params, $timeout, $signal, $paramTypes, false)->rows;
+    }
+
+    /**
      * Execute a query asynchronously using native PostgreSQL parameter binding ($1, $2, ...)
      * when $params is non-empty, or simple query protocol when $params is empty (allowing DDL scripts).
      *
@@ -163,8 +260,10 @@ final class PostgresConnection
             throw self::makePdoException('08006', 'PostgreSQL socket is closed');
         }
 
+        $this->knownIdle = false;
         $effectiveTimeout = $timeout ?? $this->config->queryTimeout;
-        $deadline = microtime(true) + $effectiveTimeout;
+        $now = microtime(true);
+        $deadline = $now + $effectiveTimeout;
 
         // Only drain stale results if a previous command exited abnormally
         if ($this->dirty) {
@@ -177,12 +276,12 @@ final class PostgresConnection
         // Use per-connection libpq prepared statements for single-statement parameterized or SELECT queries
         // so PostgreSQL skips SQL parse/analyze/plan on repeated executions (matching pgx / tokio-postgres).
         $encoded = $params === [] ? [] : $this->encodeParams($handle, $params, $paramTypes);
-        $canPrepare = !str_contains($sql, ';')
-            && ($params !== [] || strncasecmp(ltrim($sql), 'SELECT ', 7) === 0);
+        $stmtName = $this->preparedStatements[$sql] ?? null;
 
-        if ($canPrepare) {
-            $stmtName = $this->preparedStatements[$sql] ?? null;
-            if ($stmtName === null && count($this->preparedStatements) < self::MAX_PREPARED_STATEMENTS) {
+        if ($stmtName === null) {
+            $canPrepare = !str_contains($sql, ';')
+                && ($params !== [] || strncasecmp(ltrim($sql), 'SELECT ', 7) === 0);
+            if ($canPrepare && count($this->preparedStatements) < self::MAX_PREPARED_STATEMENTS) {
                 $candidate = 'omni_s' . (++$this->stmtSeq);
                 $this->dirty = true;
                 if (!@pg_send_prepare($handle, $candidate, $sql)) {
@@ -198,55 +297,55 @@ final class PostgresConnection
                 $this->preparedStatements[$sql] = $candidate;
                 $stmtName = $candidate;
             }
+        }
 
-            if ($stmtName !== null) {
-                $this->dirty = true;
-                if (!@pg_send_execute($handle, $stmtName, $encoded)) {
-                    $err = @pg_last_error($handle) ?: 'Failed to execute prepared PostgreSQL statement';
-                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
-                        $this->close();
-                    }
+        if ($stmtName !== null) {
+            $this->dirty = true;
+            if (!@pg_send_execute($handle, $stmtName, $encoded)) {
+                $err = @pg_last_error($handle) ?: 'Failed to execute prepared PostgreSQL statement';
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException('08006', $err);
+            }
+            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
+            $res = @pg_get_result($handle);
+            while (@pg_get_result($handle) !== false) {
+                // drain any trailing frames
+            }
+            $this->dirty = false;
+            $this->lastUsedAt = $now;
+
+            if (!$res instanceof PgResult) {
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+                    $this->close();
                     throw self::makePdoException('08006', $err);
                 }
-                $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
-                $res = @pg_get_result($handle);
-                while (@pg_get_result($handle) !== false) {
-                    // drain any trailing frames
-                }
-                $this->dirty = false;
-                $this->lastUsedAt = microtime(true);
+                return new PostgresResult();
+            }
 
-                if (!$res instanceof PgResult) {
-                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
-                        $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
-                        $this->close();
-                        throw self::makePdoException('08006', $err);
-                    }
-                    return new PostgresResult();
-                }
-
-                $status = pg_result_status($res);
-                if ($status === PGSQL_TUPLES_OK || $status === PGSQL_COMMAND_OK) {
-                    return $this->decodeResult($res, $stmtName, $captureInsertId);
-                }
-
-                if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
-                    $sqlState = (string) (pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: 'HY000');
-                    if (($sqlState === '0A000' || $sqlState === '26000') && @pg_transaction_status($handle) !== PGSQL_TRANSACTION_INERROR) {
-                        unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
-                        return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, $captureInsertId);
-                    }
-                    $primary = (string) (pg_result_error_field($res, PGSQL_DIAG_MESSAGE_PRIMARY) ?: pg_result_error($res) ?: 'PostgreSQL query error');
-                    $detail = pg_result_error_field($res, PGSQL_DIAG_MESSAGE_DETAIL);
-                    $fullMsg = "SQLSTATE[{$sqlState}]: {$primary}" . ($detail ? " ({$detail})" : '');
-                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
-                        $this->close();
-                    }
-                    throw self::makePdoException($sqlState, $fullMsg);
-                }
-
+            $status = pg_result_status($res);
+            if ($status === PGSQL_TUPLES_OK || $status === PGSQL_COMMAND_OK) {
                 return $this->decodeResult($res, $stmtName, $captureInsertId);
             }
+
+            if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
+                $sqlState = (string) (pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: 'HY000');
+                if (($sqlState === '0A000' || $sqlState === '26000') && @pg_transaction_status($handle) !== PGSQL_TRANSACTION_INERROR) {
+                    unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
+                    return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, $captureInsertId);
+                }
+                $primary = (string) (pg_result_error_field($res, PGSQL_DIAG_MESSAGE_PRIMARY) ?: pg_result_error($res) ?: 'PostgreSQL query error');
+                $detail = pg_result_error_field($res, PGSQL_DIAG_MESSAGE_DETAIL);
+                $fullMsg = "SQLSTATE[{$sqlState}]: {$primary}" . ($detail ? " ({$detail})" : '');
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException($sqlState, $fullMsg);
+            }
+
+            return $this->decodeResult($res, $stmtName, $captureInsertId);
         }
 
         return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, $captureInsertId);
@@ -300,8 +399,14 @@ final class PostgresConnection
         ?AbortSignal $signal,
     ): void {
         try {
+            $firstWait = true;
             while (pg_connection_busy($handle)) {
-                $remaining = $deadline - microtime(true);
+                if ($firstWait) {
+                    $firstWait = false;
+                    $remaining = $effectiveTimeout;
+                } else {
+                    $remaining = $deadline - microtime(true);
+                }
                 if ($remaining <= 0.0) {
                     $this->cancelAndDrain($handle);
                     throw self::makePdoException('57014', "PostgreSQL query timed out after {$effectiveTimeout}s");
@@ -428,6 +533,11 @@ final class PostgresConnection
         return $this->closed || !$this->handle instanceof PgHandle;
     }
 
+    public function isKnownIdle(): bool
+    {
+        return $this->knownIdle && !$this->closed;
+    }
+
     public function isAlive(): bool
     {
         if ($this->closed || !$this->handle instanceof PgHandle || !is_resource($this->socket)) {
@@ -438,9 +548,10 @@ final class PostgresConnection
 
     public function isIdle(): bool
     {
-        if (!$this->isAlive() || !$this->handle instanceof PgHandle) {
+        if ($this->closed || !$this->handle instanceof PgHandle || !is_resource($this->socket)) {
             return false;
         }
+        // PQtransactionStatus returns PQTRANS_UNKNOWN when the connection is not PGSQL_CONNECTION_OK
         return @pg_transaction_status($this->handle) === PGSQL_TRANSACTION_IDLE;
     }
 
@@ -477,6 +588,7 @@ final class PostgresConnection
             return;
         }
         $this->closed = true;
+        $this->knownIdle = false;
         $this->preparedStatements = [];
         $this->stmtMeta = [];
         if ($this->readWatcher !== null && $this->readWatcherLoop !== null) {
@@ -564,6 +676,166 @@ final class PostgresConnection
             $encoded[] = (string) $value;
         }
         return $encoded;
+    }
+
+    /**
+     * Decode SELECT rows directly without allocating a PostgresResult wrapper or calling pg_affected_rows().
+     *
+     * @return list<array<string, mixed>>
+     */
+    private function decodeRowsOnly(PgResult $res, string $stmtName): array
+    {
+        $numRows = pg_num_rows($res);
+        if ($numRows === 0) {
+            return [];
+        }
+
+        $numFields = pg_num_fields($res);
+        if ($numFields === 0) {
+            return [];
+        }
+
+        $meta = $this->stmtMeta[$stmtName] ?? null;
+        if ($meta !== null && count($meta[0]) === $numFields) {
+            [, $intCols, $floatCols, $boolCols, $byteaCols] = $meta;
+        } else {
+            $columns = [];
+            $intCols = [];
+            $floatCols = [];
+            $boolCols = [];
+            $byteaCols = [];
+            for ($i = 0; $i < $numFields; $i++) {
+                $name = (string) pg_field_name($res, $i);
+                $type = (string) pg_field_type($res, $i);
+                $columns[$i] = $name;
+                if ($type === 'int4' || $type === 'int8' || $type === 'int2' || $type === 'oid') {
+                    $intCols[] = $name;
+                } elseif ($type === 'float8' || $type === 'float4') {
+                    $floatCols[] = $name;
+                } elseif ($type === 'bool') {
+                    $boolCols[] = $name;
+                } elseif ($type === 'bytea') {
+                    $byteaCols[] = $name;
+                }
+            }
+            $this->stmtMeta[$stmtName] = [$columns, $intCols, $floatCols, $boolCols, $byteaCols];
+        }
+
+        $intCount = count($intCols);
+        $hasOnlyInts = $intCount > 0 && $floatCols === [] && $boolCols === [] && $byteaCols === [];
+
+        if ($numRows === 1) {
+            $row = pg_fetch_assoc($res, 0);
+            if (!is_array($row)) {
+                return [];
+            }
+            if ($hasOnlyInts) {
+                if ($intCount === 1) {
+                    $c0 = $intCols[0];
+                    if ($row[$c0] !== null) {
+                        $row[$c0] = (int) $row[$c0];
+                    }
+                } elseif ($intCount === 2) {
+                    $c0 = $intCols[0];
+                    $c1 = $intCols[1];
+                    if ($row[$c0] !== null) {
+                        $row[$c0] = (int) $row[$c0];
+                    }
+                    if ($row[$c1] !== null) {
+                        $row[$c1] = (int) $row[$c1];
+                    }
+                } else {
+                    foreach ($intCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (int) $row[$c];
+                        }
+                    }
+                }
+            } elseif ($intCount > 0 || $floatCols !== [] || $boolCols !== [] || $byteaCols !== []) {
+                foreach ($intCols as $c) {
+                    if ($row[$c] !== null) {
+                        $row[$c] = (int) $row[$c];
+                    }
+                }
+                foreach ($floatCols as $c) {
+                    if ($row[$c] !== null) {
+                        $row[$c] = (float) $row[$c];
+                    }
+                }
+                foreach ($boolCols as $c) {
+                    if ($row[$c] !== null) {
+                        $v = $row[$c];
+                        $row[$c] = $v === 't' || $v === 'true' || $v === '1';
+                    }
+                }
+                foreach ($byteaCols as $c) {
+                    if ($row[$c] !== null) {
+                        $row[$c] = pg_unescape_bytea($row[$c]);
+                    }
+                }
+            }
+            return [$row];
+        }
+
+        $rows = pg_fetch_all($res, PGSQL_ASSOC);
+        if (!is_array($rows)) {
+            return [];
+        }
+        if ($hasOnlyInts) {
+            if ($intCount === 1) {
+                $c0 = $intCols[0];
+                for ($i = 0; $i < $numRows; $i++) {
+                    if ($rows[$i][$c0] !== null) {
+                        $rows[$i][$c0] = (int) $rows[$i][$c0];
+                    }
+                }
+            } elseif ($intCount === 2) {
+                $c0 = $intCols[0];
+                $c1 = $intCols[1];
+                for ($i = 0; $i < $numRows; $i++) {
+                    if ($rows[$i][$c0] !== null) {
+                        $rows[$i][$c0] = (int) $rows[$i][$c0];
+                    }
+                    if ($rows[$i][$c1] !== null) {
+                        $rows[$i][$c1] = (int) $rows[$i][$c1];
+                    }
+                }
+            } else {
+                for ($i = 0; $i < $numRows; $i++) {
+                    foreach ($intCols as $c) {
+                        if ($rows[$i][$c] !== null) {
+                            $rows[$i][$c] = (int) $rows[$i][$c];
+                        }
+                    }
+                }
+            }
+        } elseif ($intCount > 0 || $floatCols !== [] || $boolCols !== [] || $byteaCols !== []) {
+            for ($i = 0; $i < $numRows; $i++) {
+                foreach ($intCols as $c) {
+                    if ($rows[$i][$c] !== null) {
+                        $rows[$i][$c] = (int) $rows[$i][$c];
+                    }
+                }
+                foreach ($floatCols as $c) {
+                    if ($rows[$i][$c] !== null) {
+                        $rows[$i][$c] = (float) $rows[$i][$c];
+                    }
+                }
+                foreach ($boolCols as $c) {
+                    if ($rows[$i][$c] !== null) {
+                        $v = $rows[$i][$c];
+                        $rows[$i][$c] = $v === 't' || $v === 'true' || $v === '1';
+                    }
+                }
+                foreach ($byteaCols as $c) {
+                    if ($rows[$i][$c] !== null) {
+                        $rows[$i][$c] = pg_unescape_bytea($rows[$i][$c]);
+                    }
+                }
+            }
+        }
+
+        return $rows;
     }
 
     private function decodeResult(PgResult $res, ?string $stmtName = null, bool $captureInsertId = true): PostgresResult
@@ -748,6 +1020,7 @@ final class PostgresConnection
             $this->readTimer = null;
             $this->readTimerAt = 0.0;
             $this->readWatcherLoop = $loop;
+            $this->readLoopIsNative = $loop instanceof Loop;
         }
 
         if ($this->readWatcher === null) {
@@ -779,7 +1052,8 @@ final class PostgresConnection
         }
 
         $this->readFiber = $fiber;
-        if ($loop instanceof Loop) {
+        if ($this->readLoopIsNative) {
+            /** @var Loop $loop */
             $loop->noteSuspend();
         }
         try {
@@ -787,7 +1061,8 @@ final class PostgresConnection
         } finally {
             $this->readFiber = null;
             $this->readDeadline = 0.0;
-            if ($loop instanceof Loop) {
+            if ($this->readLoopIsNative) {
+                /** @var Loop $loop */
                 $loop->noteResume();
             }
         }

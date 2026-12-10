@@ -22,6 +22,12 @@ class Router
     private static array $routes = [];
     /** @var array<string, array<string, array<string, mixed>>> O(1) 静态路由查找表 [$method][$path] */
     private static array $staticRouteMap = [];
+    /** @var array<string, array<string, array<string, mixed>>> O(1) 单尾参动态路由查找表 [$method][$prefix] */
+    private static array $prefixRouteMap = [];
+    /** @var array<string, array<string, true>> 同前缀多路由冲突标记（回退正则顺序匹配） */
+    private static array $ambiguousPrefixes = [];
+    /** @var array<string, bool> 是否已注册可能抢先匹配的广义动态路由（如 {p:path} 或非尾段参数） */
+    private static array $hasBroadDynamic = [];
     /** @var array<string, list<array<string, mixed>>> 按方法分桶的动态路由列表 */
     private static array $dynamicRoutesByMethod = [];
     private static array $groups = [];
@@ -262,6 +268,37 @@ class Router
             }
         } else {
             self::$dynamicRoutesByMethod[$method][] = $routeEntry;
+            $thisBroad = false;
+            if (
+                count($params) === 1
+                && preg_match('#^([^\{]*/)\{([^}:]+)(?::([^}]+))?\}$#', $fullPath, $pm) === 1
+            ) {
+                $prefix = $pm[1];
+                $pName = $pm[2];
+                $pType = $pm[3] ?? 'any';
+                if ($pType === 'path') {
+                    $thisBroad = true;
+                } elseif (
+                    empty(self::$hasBroadDynamic[$method])
+                    && empty(self::$hasBroadDynamic['*'])
+                    && !isset(self::$ambiguousPrefixes[$method][$prefix])
+                    && in_array($pType, ['any', 'int', 'id', 'sint', 'alpha', 'alnum', 'slug'], true)
+                ) {
+                    if (isset(self::$prefixRouteMap[$method][$prefix])) {
+                        unset(self::$prefixRouteMap[$method][$prefix]);
+                        self::$ambiguousPrefixes[$method][$prefix] = true;
+                    } else {
+                        $routeEntry['prefixParamName'] = $pName;
+                        $routeEntry['prefixParamType'] = $pType;
+                        self::$prefixRouteMap[$method][$prefix] = $routeEntry;
+                    }
+                }
+            } else {
+                $thisBroad = true;
+            }
+            if ($thisBroad) {
+                self::$hasBroadDynamic[$method] = true;
+            }
         }
     }
     
@@ -305,6 +342,23 @@ class Router
 
         if ($matchedRoute !== null) {
             return self::executeMatchedRoute($writer, $request, $matchedRoute, []);
+        }
+
+        // 3.5. O(1) 单尾参动态路由快速匹配（如 /api/users/{id}，零正则零数组分配）
+        if (self::$prefixRouteMap !== [] && ($lastSlash = strrpos($path, '/')) !== false) {
+            $prefix = substr($path, 0, $lastSlash + 1);
+            $pRoute = self::$prefixRouteMap[$method][$prefix]
+                ?? ($method === 'HEAD' ? (self::$prefixRouteMap['GET'][$prefix] ?? null) : null)
+                ?? (self::$prefixRouteMap['*'][$prefix] ?? null);
+            if ($pRoute !== null) {
+                $seg = substr($path, $lastSlash + 1);
+                if ($seg !== '') {
+                    $val = self::matchPrefixParam($seg, $pRoute['prefixParamType']);
+                    if ($val !== null) {
+                        return self::executeMatchedRoute($writer, $request, $pRoute, [$pRoute['prefixParamName'] => $val]);
+                    }
+                }
+            }
         }
 
         // 4. 动态路由按 HTTP 方法分桶匹配
@@ -480,11 +534,29 @@ class Router
             case 'any':
             default:
                 // 对任意类型进行基本清理
-                // HTML 实体编码（防止 XSS）
-                return htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
+                // HTML 实体编码（防止 XSS），无特殊字符时跳过编码
+                return strpbrk($value, "&<>\"'") === false
+                    ? $value
+                    : htmlspecialchars($value, ENT_QUOTES, 'UTF-8');
         }
     }
-    
+
+    /**
+     * O(1) 单尾参校验与类型转换（匹配失败返回 null，由上层回退正则路由）
+     */
+    private static function matchPrefixParam(string $value, string $type): string|int|null
+    {
+        return match ($type) {
+            'any' => strpbrk($value, "&<>\"'") === false ? $value : htmlspecialchars($value, ENT_QUOTES, 'UTF-8'),
+            'int', 'id' => ctype_digit($value) ? (int) $value : null,
+            'sint' => (ctype_digit($value) || (strlen($value) > 1 && $value[0] === '-' && ctype_digit(substr($value, 1)))) ? (int) $value : null,
+            'alpha' => ctype_alpha($value) ? $value : null,
+            'alnum' => ctype_alnum($value) ? $value : null,
+            'slug' => strspn($value, 'abcdefghijklmnopqrstuvwxyz0123456789-') === strlen($value) ? $value : null,
+            default => null,
+        };
+    }
+
     /**
      * 清空所有路由（测试用）
      */
@@ -492,6 +564,9 @@ class Router
     {
         self::$routes = [];
         self::$staticRouteMap = [];
+        self::$prefixRouteMap = [];
+        self::$ambiguousPrefixes = [];
+        self::$hasBroadDynamic = [];
         self::$dynamicRoutesByMethod = [];
         self::$groups = [];
         self::$middlewares = [];

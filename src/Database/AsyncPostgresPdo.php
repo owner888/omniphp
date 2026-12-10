@@ -32,6 +32,7 @@ class AsyncPostgresPdo extends PDO
     /** @var WeakMap<Fiber, object> RAII guards ensuring abandoned transactions release their pool slot on Fiber GC */
     private WeakMap $fiberTransactions;
     private ?object $rootTransaction = null;
+    private int $activeTxCount = 0;
 
     /** @var WeakMap<Fiber, string> */
     private WeakMap $fiberInsertIds;
@@ -85,8 +86,36 @@ class AsyncPostgresPdo extends PDO
             $conn = $this->rootTransaction->detach();
             $conn?->close();
             $this->rootTransaction = null;
+            $this->activeTxCount = max(0, $this->activeTxCount - 1);
         }
         $this->pool->close();
+    }
+
+    /**
+     * Zero-object-allocation SELECT fast path used by {@see QueryBuilder::get()}.
+     *
+     * @param list<mixed> $params
+     * @param array<int, int> $paramTypes
+     * @return list<array<string, mixed>>
+     */
+    public function runQueryRows(
+        string $sql,
+        array $params = [],
+        array $paramTypes = [],
+        ?float $timeout = null,
+        ?AbortSignal $signal = null,
+        ?float $now = null,
+    ): array {
+        if ($this->activeTxCount === 0 && !ClientLoop::isForeignFiber() && Fiber::getCurrent() !== null) {
+            $conn = $this->pool->acquire($signal, $now);
+            try {
+                return $conn->queryRows($sql, $params, $timeout, $signal, $paramTypes, $now);
+            } finally {
+                $this->pool->release($conn, true);
+            }
+        }
+
+        return $this->runQuery($sql, $params, $paramTypes, $timeout, $signal)->rows;
     }
 
     /**
@@ -206,7 +235,10 @@ class AsyncPostgresPdo extends PDO
             }
         });
 
-        $guard = self::makeTxGuard($conn, $this->pool);
+        $guard = self::makeTxGuard($conn, $this->pool, function (): void {
+            $this->activeTxCount = max(0, $this->activeTxCount - 1);
+        });
+        $this->activeTxCount++;
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
             $this->fiberTransactions[$fiber] = $guard;
@@ -324,6 +356,9 @@ class AsyncPostgresPdo extends PDO
 
     private function currentTxConnection(): ?PostgresConnection
     {
+        if ($this->activeTxCount === 0) {
+            return null;
+        }
         $fiber = Fiber::getCurrent();
         $guard = $fiber !== null ? ($this->fiberTransactions[$fiber] ?? null) : $this->rootTransaction;
         return $guard?->connection();
@@ -331,24 +366,38 @@ class AsyncPostgresPdo extends PDO
 
     private function takeTxConnection(): ?PostgresConnection
     {
+        if ($this->activeTxCount === 0) {
+            return null;
+        }
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
             $guard = $this->fiberTransactions[$fiber] ?? null;
             unset($this->fiberTransactions[$fiber]);
-            return $guard?->detach();
+            $conn = $guard?->detach();
+            if ($conn !== null) {
+                $this->activeTxCount = max(0, $this->activeTxCount - 1);
+            }
+            return $conn;
         }
         $guard = $this->rootTransaction;
         $this->rootTransaction = null;
-        return $guard?->detach();
+        $conn = $guard?->detach();
+        if ($conn !== null) {
+            $this->activeTxCount = max(0, $this->activeTxCount - 1);
+        }
+        return $conn;
     }
 
-    private static function makeTxGuard(PostgresConnection $conn, PostgresPool $pool): object
+    private static function makeTxGuard(PostgresConnection $conn, PostgresPool $pool, \Closure $onRelease): object
     {
-        return new class($conn, $pool) {
+        return new class($conn, $pool, $onRelease) {
             private ?PostgresConnection $conn;
 
-            public function __construct(PostgresConnection $conn, private readonly PostgresPool $pool)
-            {
+            public function __construct(
+                PostgresConnection $conn,
+                private readonly PostgresPool $pool,
+                private readonly \Closure $onRelease,
+            ) {
                 $this->conn = $conn;
             }
 
@@ -369,6 +418,7 @@ class AsyncPostgresPdo extends PDO
                 if ($this->conn !== null) {
                     $c = $this->conn;
                     $this->conn = null;
+                    ($this->onRelease)();
                     // Abandoned transaction: close dirty connection and free pool slot (no I/O in destructor).
                     $c->close();
                     $this->pool->release($c);

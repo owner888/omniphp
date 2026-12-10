@@ -29,6 +29,21 @@ class AsyncPostgresStatement extends PDOStatement
     private int $cursor = 0;
     private int $defaultFetchMode = PDO::FETCH_ASSOC;
 
+    /**
+     * Zero-allocation O(1) cache lookup for positional `?` SQL already translated to `$1, $2, ...`.
+     * Returns null on cache miss or placeholder count mismatch.
+     *
+     * @param array<int|string, mixed> $params
+     */
+    public static function lookupPositionalSql(string $sql, array $params): ?string
+    {
+        $cached = self::$positionalSqlCache[$sql] ?? null;
+        if ($cached !== null && count($params) === $cached[1] && array_is_list($params)) {
+            return $cached[0];
+        }
+        return null;
+    }
+
     /** @var array<string, array{0: string, 1: int}> Bounded cache for positional `?` SQL translation */
     private static array $positionalSqlCache = [];
 

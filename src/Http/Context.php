@@ -333,6 +333,7 @@ class Context
 
     private static bool $prettyJson = false;
     private static bool $stripNullsEnabled = true;
+    private static ?bool $hasSendJsonRaw = null;
 
     public static function setPrettyJson(bool $enabled): void
     {
@@ -370,10 +371,22 @@ class Context
     public function json(array $data, int $status = 200, array $headers = []): void
     {
         $payload = self::$stripNullsEnabled ? self::stripNulls($data) : $data;
+        $encoded = (string) json_encode(
+            $payload,
+            self::$prettyJson ? (JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT) : JSON_UNESCAPED_UNICODE,
+        );
+        if ($status === 200 && $headers === []) {
+            self::$hasSendJsonRaw ??= method_exists(ResponseWriter::class, 'sendJsonRaw');
+            if (self::$hasSendJsonRaw) {
+                $this->writer->sendJsonRaw($encoded);
+                $this->aborted = true;
+                return;
+            }
+        }
         $this->send(
             $status,
             $headers === [] ? self::JSON_HEADERS : array_merge(self::JSON_HEADERS, $headers),
-            (string) json_encode($payload, self::jsonEncodeFlags()),
+            $encoded,
         );
     }
 
