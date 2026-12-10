@@ -92,6 +92,34 @@ class AsyncPostgresPdo extends PDO
     }
 
     /**
+     * Zero-wrapper-allocation single-row SELECT fast path used by {@see QueryBuilder::first()}.
+     *
+     * @param list<mixed> $params
+     * @param array<int, int> $paramTypes
+     * @return ?array<string, mixed>
+     */
+    public function runQueryFirstRow(
+        string $sql,
+        array $params = [],
+        array $paramTypes = [],
+        ?float $timeout = null,
+        ?AbortSignal $signal = null,
+        ?float $now = null,
+    ): ?array {
+        if ($this->activeTxCount === 0 && !ClientLoop::isForeignFiber() && Fiber::getCurrent() !== null) {
+            $conn = $this->pool->acquire($signal, $now);
+            try {
+                return $conn->queryFirstRow($sql, $params, $timeout, $signal, $paramTypes, $now);
+            } finally {
+                $this->pool->release($conn, true);
+            }
+        }
+
+        $rows = $this->runQuery($sql, $params, $paramTypes, $timeout, $signal)->rows;
+        return $rows[0] ?? null;
+    }
+
+    /**
      * Zero-object-allocation SELECT fast path used by {@see QueryBuilder::get()}.
      *
      * @param list<mixed> $params

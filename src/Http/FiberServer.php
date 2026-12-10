@@ -240,7 +240,7 @@ final class FiberServer
     public static function handler(): Closure
     {
         return static function (ServerRequest $request, ResponseWriter $writer): void {
-            if (isset(self::$wsRoutes[$request->path]) && Handshake::isUpgradeRequest($request)) {
+            if (self::$wsRoutes !== [] && isset(self::$wsRoutes[$request->path]) && Handshake::isUpgradeRequest($request)) {
                 $route = self::$wsRoutes[$request->path];
                 $ws = $writer->upgrade($request, $route['subprotocol'], maxMessageBytes: $route['maxMessageBytes']);
                 try {

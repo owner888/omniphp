@@ -1211,7 +1211,55 @@ class QueryBuilder
      */
     public function first(array|string $columns = ['*']): ?array
     {
-        $this->limit(1);
+        $this->limit = 1;
+        if ($this->pdo instanceof AsyncPostgresPdo) {
+            if ($columns !== ['*'] && $this->select === ['*']) {
+                $this->select(is_array($columns) ? $columns : [$columns]);
+            }
+            $start = microtime(true);
+            $sql = $this->buildSelectSql();
+            $this->lastExecutedSql = $sql;
+            if ($this->bindings === [] && !str_contains($sql, '??')) {
+                $pgSql = $sql;
+                $positional = [];
+                $positionalTypes = [];
+            } else {
+                $cachedSql = AsyncPostgresStatement::lookupPositionalSql($sql, $this->bindings);
+                if ($cachedSql !== null) {
+                    $pgSql = $cachedSql;
+                    $positional = $this->bindings;
+                    $positionalTypes = [];
+                } else {
+                    [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+                }
+            }
+            try {
+                $row = $this->pdo->runQueryFirstRow($pgSql, $positional, $positionalTypes, null, null, $start);
+                DB::logQuery($sql, $this->bindings, microtime(true) - $start);
+                return $row;
+            } catch (\PDOException $e) {
+                $isDefaultDb = DB::isInitialized() && $this->pdo === DB::connection();
+                if ($isDefaultDb && !DB::inTransaction() && DB::isConnectionError($e)) {
+                    Logger::warning("[DB] QueryBuilder: connection lost, reconnecting...");
+                    DB::reconnect();
+                    $this->pdo = DB::connection();
+                    $start = microtime(true);
+                    $row = $this->pdo instanceof AsyncPostgresPdo
+                        ? $this->pdo->runQueryFirstRow($pgSql, $positional, $positionalTypes, null, null, $start)
+                        : (function () use ($sql): ?array {
+                            $stmt = $this->pdo->prepare($sql);
+                            $stmt->execute($this->bindings);
+                            $res = $stmt->fetch();
+                            return is_array($res) ? $res : null;
+                        })();
+                    DB::logQuery($sql, $this->bindings, microtime(true) - $start);
+                    return $row;
+                }
+                DB::logQuery('FAILED: ' . $sql, $this->bindings, microtime(true) - $start);
+                throw $e;
+            }
+        }
+
         $results = $this->get($columns);
         return $results[0] ?? null;
     }

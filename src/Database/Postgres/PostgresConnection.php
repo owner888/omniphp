@@ -34,7 +34,7 @@ final class PostgresConnection
     private bool $knownIdle = false;
     /** @var array<string, string> Per-connection libpq prepared statement cache (sql => stmtName) */
     private array $preparedStatements = [];
-    /** @var array<string, array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>, 4: list<string>}> Cached column names & type-split cast lists per stmtName */
+    /** @var array<string, array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>, 4: list<string>, 5: int, 6: int, 7: string, 8: string}> Cached column names, type-split cast lists, field count, cast mode, and unrolled int column names */
     private array $stmtMeta = [];
     private int $stmtSeq = 0;
     private const int MAX_PREPARED_STATEMENTS = 128;
@@ -144,6 +144,103 @@ final class PostgresConnection
     }
 
     /**
+     * Ultra-fast single-row SELECT query for QueryBuilder::first() — skips pg_num_rows,
+     * skips pg_num_fields on stmtMeta hit, skips PostgresResult and [$row] wrapper allocations.
+     *
+     * @param list<mixed> $params
+     * @param array<int, int> $paramTypes
+     * @return ?array<string, mixed>
+     */
+    public function queryFirstRow(
+        string $sql,
+        array $params = [],
+        ?float $timeout = null,
+        ?AbortSignal $signal = null,
+        array $paramTypes = [],
+        ?float $now = null,
+    ): ?array {
+        $handle = $this->handle;
+        if ($this->closed || !$handle instanceof PgHandle) {
+            throw self::makePdoException('08006', 'PostgreSQL connection is closed');
+        }
+        $socket = $this->socket;
+        if (!is_resource($socket)) {
+            $this->close();
+            throw self::makePdoException('08006', 'PostgreSQL socket is closed');
+        }
+
+        $stmtName = $this->preparedStatements[$sql] ?? null;
+        if ($stmtName !== null && !$this->dirty) {
+            $effectiveTimeout = $timeout ?? $this->config->queryTimeout;
+            $now ??= microtime(true);
+            $deadline = $now + $effectiveTimeout;
+            if ($params === []) {
+                $encoded = [];
+            } elseif ($paramTypes === [] && count($params) === 1 && (is_int($params[0]) || is_string($params[0]) || is_float($params[0]))) {
+                $encoded = [(string) $params[0]];
+            } else {
+                $encoded = $this->encodeParams($handle, $params, $paramTypes);
+            }
+
+            $this->knownIdle = false;
+            $this->dirty = true;
+            if (!@pg_send_execute($handle, $stmtName, $encoded)) {
+                $err = @pg_last_error($handle) ?: 'Failed to execute prepared PostgreSQL statement';
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException('08006', $err);
+            }
+            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal, true);
+            $res = @pg_get_result($handle);
+            while (@pg_get_result($handle) !== false) {
+                // drain trailing frames
+            }
+            $this->dirty = false;
+            $this->lastUsedAt = $now;
+
+            if (!$res instanceof PgResult) {
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+                    $this->close();
+                    throw self::makePdoException('08006', $err);
+                }
+                return null;
+            }
+
+            $status = pg_result_status($res);
+            if ($status === PGSQL_TUPLES_OK) {
+                $this->knownIdle = true;
+                return $this->decodeFirstRowOnly($res, $stmtName);
+            }
+            if ($status === PGSQL_COMMAND_OK) {
+                $this->knownIdle = true;
+                return null;
+            }
+            if ($status === PGSQL_FATAL_ERROR || $status === PGSQL_BAD_RESPONSE) {
+                $sqlState = (string) (pg_result_error_field($res, PGSQL_DIAG_SQLSTATE) ?: 'HY000');
+                if (($sqlState === '0A000' || $sqlState === '26000') && @pg_transaction_status($handle) !== PGSQL_TRANSACTION_INERROR) {
+                    unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
+                    $rows = $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal, false)->rows;
+                    return $rows[0] ?? null;
+                }
+                $primary = (string) (pg_result_error_field($res, PGSQL_DIAG_MESSAGE_PRIMARY) ?: pg_result_error($res) ?: 'PostgreSQL query error');
+                $detail = pg_result_error_field($res, PGSQL_DIAG_MESSAGE_DETAIL);
+                $fullMsg = "SQLSTATE[{$sqlState}]: {$primary}" . ($detail ? " ({$detail})" : '');
+                if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                    $this->close();
+                }
+                throw self::makePdoException($sqlState, $fullMsg);
+            }
+
+            return $this->decodeFirstRowOnly($res, $stmtName);
+        }
+
+        $rows = $this->query($sql, $params, $timeout, $signal, $paramTypes, false)->rows;
+        return $rows[0] ?? null;
+    }
+
+    /**
      * Fast-path SELECT query returning decoded associative rows directly without allocating PostgresResult.
      *
      * @param list<mixed> $params
@@ -191,7 +288,7 @@ final class PostgresConnection
                 }
                 throw self::makePdoException('08006', $err);
             }
-            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
+            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal, true);
             $res = @pg_get_result($handle);
             while (@pg_get_result($handle) !== false) {
                 // drain trailing frames
@@ -308,7 +405,7 @@ final class PostgresConnection
                 }
                 throw self::makePdoException('08006', $err);
             }
-            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal);
+            $this->waitUntilReady($handle, $socket, $deadline, $effectiveTimeout, $signal, true);
             $res = @pg_get_result($handle);
             while (@pg_get_result($handle) !== false) {
                 // drain any trailing frames
@@ -397,9 +494,38 @@ final class PostgresConnection
         float $deadline,
         float $effectiveTimeout,
         ?AbortSignal $signal,
+        bool $knownBusy = false,
     ): void {
         try {
             $firstWait = true;
+            if ($knownBusy) {
+                do {
+                    if ($firstWait) {
+                        $firstWait = false;
+                        $remaining = $effectiveTimeout;
+                    } else {
+                        $remaining = $deadline - microtime(true);
+                    }
+                    if ($remaining <= 0.0) {
+                        $this->cancelAndDrain($handle);
+                        throw self::makePdoException('57014', "PostgreSQL query timed out after {$effectiveTimeout}s");
+                    }
+
+                    if ($signal === null) {
+                        $this->awaitReadableFast($remaining, $deadline);
+                    } else {
+                        self::waitSocket($socket, false, $remaining, $signal);
+                    }
+
+                    if (!@pg_consume_input($handle)) {
+                        $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+                        $this->close();
+                        throw self::makePdoException('08006', $err);
+                    }
+                } while (pg_connection_busy($handle));
+                return;
+            }
+
             while (pg_connection_busy($handle)) {
                 if ($firstWait) {
                     $firstWait = false;
@@ -679,6 +805,126 @@ final class PostgresConnection
     }
 
     /**
+     * Build and cache column metadata + precomputed cast mode for a prepared statement.
+     *
+     * @return array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>, 4: list<string>, 5: int, 6: int, 7: string, 8: string}
+     */
+    private function buildStmtMeta(PgResult $res, ?string $stmtName, int $numFields): array
+    {
+        $columns = [];
+        $intCols = [];
+        $floatCols = [];
+        $boolCols = [];
+        $byteaCols = [];
+        for ($i = 0; $i < $numFields; $i++) {
+            $name = (string) pg_field_name($res, $i);
+            $type = (string) pg_field_type($res, $i);
+            $columns[$i] = $name;
+            if ($type === 'int4' || $type === 'int8' || $type === 'int2' || $type === 'oid') {
+                $intCols[] = $name;
+            } elseif ($type === 'float8' || $type === 'float4') {
+                $floatCols[] = $name;
+            } elseif ($type === 'bool') {
+                $boolCols[] = $name;
+            } elseif ($type === 'bytea') {
+                $byteaCols[] = $name;
+            }
+        }
+        $intCount = count($intCols);
+        if ($floatCols === [] && $boolCols === [] && $byteaCols === []) {
+            $castMode = match ($intCount) {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                default => 3,
+            };
+        } else {
+            $castMode = 4;
+        }
+        $meta = [$columns, $intCols, $floatCols, $boolCols, $byteaCols, $numFields, $castMode, $intCols[0] ?? '', $intCols[1] ?? ''];
+        if ($stmtName !== null) {
+            $this->stmtMeta[$stmtName] = $meta;
+        }
+        return $meta;
+    }
+
+    /**
+     * Decode only the first associative row (skips pg_num_rows, pg_num_fields on hit, and [$row] wrapper).
+     *
+     * @return ?array<string, mixed>
+     */
+    private function decodeFirstRowOnly(PgResult $res, string $stmtName): ?array
+    {
+        $row = pg_fetch_assoc($res, 0);
+        if (!is_array($row)) {
+            return null;
+        }
+
+        $meta = $this->stmtMeta[$stmtName] ?? null;
+        if ($meta === null || count($row) !== $meta[5]) {
+            $numFields = pg_num_fields($res);
+            if ($numFields === 0) {
+                return null;
+            }
+            $meta = $this->buildStmtMeta($res, $stmtName, $numFields);
+        }
+
+        $castMode = $meta[6];
+        if ($castMode === 0) {
+            return $row;
+        }
+        if ($castMode === 1) {
+            $c0 = $meta[7];
+            if ($row[$c0] !== null) {
+                $row[$c0] = (int) $row[$c0];
+            }
+            return $row;
+        }
+        if ($castMode === 2) {
+            $c0 = $meta[7];
+            $c1 = $meta[8];
+            if ($row[$c0] !== null) {
+                $row[$c0] = (int) $row[$c0];
+            }
+            if ($row[$c1] !== null) {
+                $row[$c1] = (int) $row[$c1];
+            }
+            return $row;
+        }
+        if ($castMode === 3) {
+            foreach ($meta[1] as $c) {
+                if ($row[$c] !== null) {
+                    $row[$c] = (int) $row[$c];
+                }
+            }
+            return $row;
+        }
+
+        foreach ($meta[1] as $c) {
+            if ($row[$c] !== null) {
+                $row[$c] = (int) $row[$c];
+            }
+        }
+        foreach ($meta[2] as $c) {
+            if ($row[$c] !== null) {
+                $row[$c] = (float) $row[$c];
+            }
+        }
+        foreach ($meta[3] as $c) {
+            if ($row[$c] !== null) {
+                $v = $row[$c];
+                $row[$c] = $v === 't' || $v === 'true' || $v === '1';
+            }
+        }
+        foreach ($meta[4] as $c) {
+            if ($row[$c] !== null) {
+                $row[$c] = pg_unescape_bytea($row[$c]);
+            }
+        }
+        return $row;
+    }
+
+    /**
      * Decode SELECT rows directly without allocating a PostgresResult wrapper or calling pg_affected_rows().
      *
      * @return list<array<string, mixed>>
@@ -696,79 +942,55 @@ final class PostgresConnection
         }
 
         $meta = $this->stmtMeta[$stmtName] ?? null;
-        if ($meta !== null && count($meta[0]) === $numFields) {
-            [, $intCols, $floatCols, $boolCols, $byteaCols] = $meta;
-        } else {
-            $columns = [];
-            $intCols = [];
-            $floatCols = [];
-            $boolCols = [];
-            $byteaCols = [];
-            for ($i = 0; $i < $numFields; $i++) {
-                $name = (string) pg_field_name($res, $i);
-                $type = (string) pg_field_type($res, $i);
-                $columns[$i] = $name;
-                if ($type === 'int4' || $type === 'int8' || $type === 'int2' || $type === 'oid') {
-                    $intCols[] = $name;
-                } elseif ($type === 'float8' || $type === 'float4') {
-                    $floatCols[] = $name;
-                } elseif ($type === 'bool') {
-                    $boolCols[] = $name;
-                } elseif ($type === 'bytea') {
-                    $byteaCols[] = $name;
-                }
-            }
-            $this->stmtMeta[$stmtName] = [$columns, $intCols, $floatCols, $boolCols, $byteaCols];
+        if ($meta === null || $meta[5] !== $numFields) {
+            $meta = $this->buildStmtMeta($res, $stmtName, $numFields);
         }
 
-        $intCount = count($intCols);
-        $hasOnlyInts = $intCount > 0 && $floatCols === [] && $boolCols === [] && $byteaCols === [];
+        $castMode = $meta[6];
 
         if ($numRows === 1) {
             $row = pg_fetch_assoc($res, 0);
             if (!is_array($row)) {
                 return [];
             }
-            if ($hasOnlyInts) {
-                if ($intCount === 1) {
-                    $c0 = $intCols[0];
-                    if ($row[$c0] !== null) {
-                        $row[$c0] = (int) $row[$c0];
-                    }
-                } elseif ($intCount === 2) {
-                    $c0 = $intCols[0];
-                    $c1 = $intCols[1];
-                    if ($row[$c0] !== null) {
-                        $row[$c0] = (int) $row[$c0];
-                    }
-                    if ($row[$c1] !== null) {
-                        $row[$c1] = (int) $row[$c1];
-                    }
-                } else {
-                    foreach ($intCols as $c) {
-                        if ($row[$c] !== null) {
-                            $row[$c] = (int) $row[$c];
-                        }
-                    }
+            if ($castMode === 1) {
+                $c0 = $meta[7];
+                if ($row[$c0] !== null) {
+                    $row[$c0] = (int) $row[$c0];
                 }
-            } elseif ($intCount > 0 || $floatCols !== [] || $boolCols !== [] || $byteaCols !== []) {
-                foreach ($intCols as $c) {
+            } elseif ($castMode === 2) {
+                $c0 = $meta[7];
+                $c1 = $meta[8];
+                if ($row[$c0] !== null) {
+                    $row[$c0] = (int) $row[$c0];
+                }
+                if ($row[$c1] !== null) {
+                    $row[$c1] = (int) $row[$c1];
+                }
+            } elseif ($castMode === 3) {
+                foreach ($meta[1] as $c) {
                     if ($row[$c] !== null) {
                         $row[$c] = (int) $row[$c];
                     }
                 }
-                foreach ($floatCols as $c) {
+            } elseif ($castMode === 4) {
+                foreach ($meta[1] as $c) {
+                    if ($row[$c] !== null) {
+                        $row[$c] = (int) $row[$c];
+                    }
+                }
+                foreach ($meta[2] as $c) {
                     if ($row[$c] !== null) {
                         $row[$c] = (float) $row[$c];
                     }
                 }
-                foreach ($boolCols as $c) {
+                foreach ($meta[3] as $c) {
                     if ($row[$c] !== null) {
                         $v = $row[$c];
                         $row[$c] = $v === 't' || $v === 'true' || $v === '1';
                     }
                 }
-                foreach ($byteaCols as $c) {
+                foreach ($meta[4] as $c) {
                     if ($row[$c] !== null) {
                         $row[$c] = pg_unescape_bytea($row[$c]);
                     }
@@ -781,56 +1003,64 @@ final class PostgresConnection
         if (!is_array($rows)) {
             return [];
         }
-        if ($hasOnlyInts) {
-            if ($intCount === 1) {
-                $c0 = $intCols[0];
-                for ($i = 0; $i < $numRows; $i++) {
-                    if ($rows[$i][$c0] !== null) {
-                        $rows[$i][$c0] = (int) $rows[$i][$c0];
-                    }
-                }
-            } elseif ($intCount === 2) {
-                $c0 = $intCols[0];
-                $c1 = $intCols[1];
-                for ($i = 0; $i < $numRows; $i++) {
-                    if ($rows[$i][$c0] !== null) {
-                        $rows[$i][$c0] = (int) $rows[$i][$c0];
-                    }
-                    if ($rows[$i][$c1] !== null) {
-                        $rows[$i][$c1] = (int) $rows[$i][$c1];
-                    }
-                }
-            } else {
-                for ($i = 0; $i < $numRows; $i++) {
-                    foreach ($intCols as $c) {
-                        if ($rows[$i][$c] !== null) {
-                            $rows[$i][$c] = (int) $rows[$i][$c];
-                        }
-                    }
+        if ($castMode === 0) {
+            return $rows;
+        }
+        if ($castMode === 1) {
+            $c0 = $meta[7];
+            for ($i = 0; $i < $numRows; $i++) {
+                if ($rows[$i][$c0] !== null) {
+                    $rows[$i][$c0] = (int) $rows[$i][$c0];
                 }
             }
-        } elseif ($intCount > 0 || $floatCols !== [] || $boolCols !== [] || $byteaCols !== []) {
+            return $rows;
+        }
+        if ($castMode === 2) {
+            $c0 = $meta[7];
+            $c1 = $meta[8];
+            for ($i = 0; $i < $numRows; $i++) {
+                if ($rows[$i][$c0] !== null) {
+                    $rows[$i][$c0] = (int) $rows[$i][$c0];
+                }
+                if ($rows[$i][$c1] !== null) {
+                    $rows[$i][$c1] = (int) $rows[$i][$c1];
+                }
+            }
+            return $rows;
+        }
+        if ($castMode === 3) {
+            $intCols = $meta[1];
             for ($i = 0; $i < $numRows; $i++) {
                 foreach ($intCols as $c) {
                     if ($rows[$i][$c] !== null) {
                         $rows[$i][$c] = (int) $rows[$i][$c];
                     }
                 }
-                foreach ($floatCols as $c) {
-                    if ($rows[$i][$c] !== null) {
-                        $rows[$i][$c] = (float) $rows[$i][$c];
-                    }
+            }
+            return $rows;
+        }
+
+        [, $intCols, $floatCols, $boolCols, $byteaCols] = $meta;
+        for ($i = 0; $i < $numRows; $i++) {
+            foreach ($intCols as $c) {
+                if ($rows[$i][$c] !== null) {
+                    $rows[$i][$c] = (int) $rows[$i][$c];
                 }
-                foreach ($boolCols as $c) {
-                    if ($rows[$i][$c] !== null) {
-                        $v = $rows[$i][$c];
-                        $rows[$i][$c] = $v === 't' || $v === 'true' || $v === '1';
-                    }
+            }
+            foreach ($floatCols as $c) {
+                if ($rows[$i][$c] !== null) {
+                    $rows[$i][$c] = (float) $rows[$i][$c];
                 }
-                foreach ($byteaCols as $c) {
-                    if ($rows[$i][$c] !== null) {
-                        $rows[$i][$c] = pg_unescape_bytea($rows[$i][$c]);
-                    }
+            }
+            foreach ($boolCols as $c) {
+                if ($rows[$i][$c] !== null) {
+                    $v = $rows[$i][$c];
+                    $rows[$i][$c] = $v === 't' || $v === 'true' || $v === '1';
+                }
+            }
+            foreach ($byteaCols as $c) {
+                if ($rows[$i][$c] !== null) {
+                    $rows[$i][$c] = pg_unescape_bytea($rows[$i][$c]);
                 }
             }
         }
@@ -847,32 +1077,11 @@ final class PostgresConnection
             return new PostgresResult([], $affected, null, []);
         }
 
-        if ($stmtName !== null && isset($this->stmtMeta[$stmtName]) && count($this->stmtMeta[$stmtName][0]) === $numFields) {
-            [$columns, $intCols, $floatCols, $boolCols, $byteaCols] = $this->stmtMeta[$stmtName];
-        } else {
-            $columns = [];
-            $intCols = [];
-            $floatCols = [];
-            $boolCols = [];
-            $byteaCols = [];
-            for ($i = 0; $i < $numFields; $i++) {
-                $name = (string) pg_field_name($res, $i);
-                $type = (string) pg_field_type($res, $i);
-                $columns[$i] = $name;
-                if ($type === 'int4' || $type === 'int8' || $type === 'int2' || $type === 'oid') {
-                    $intCols[] = $name;
-                } elseif ($type === 'float8' || $type === 'float4') {
-                    $floatCols[] = $name;
-                } elseif ($type === 'bool') {
-                    $boolCols[] = $name;
-                } elseif ($type === 'bytea') {
-                    $byteaCols[] = $name;
-                }
-            }
-            if ($stmtName !== null) {
-                $this->stmtMeta[$stmtName] = [$columns, $intCols, $floatCols, $boolCols, $byteaCols];
-            }
+        $meta = $stmtName !== null ? ($this->stmtMeta[$stmtName] ?? null) : null;
+        if ($meta === null || $meta[5] !== $numFields) {
+            $meta = $this->buildStmtMeta($res, $stmtName, $numFields);
         }
+        [$columns, $intCols, $floatCols, $boolCols, $byteaCols] = $meta;
 
         $numRows = pg_num_rows($res);
         if ($numRows === 0) {
@@ -1052,19 +1261,18 @@ final class PostgresConnection
         }
 
         $this->readFiber = $fiber;
-        if ($this->readLoopIsNative) {
-            /** @var Loop $loop */
-            $loop->noteSuspend();
+        if (!$this->readLoopIsNative || !$loop->watchingStalls) {
+            Fiber::suspend();
+            return;
         }
+        /** @var Loop $loop */
+        $loop->noteSuspend();
         try {
             Fiber::suspend();
         } finally {
             $this->readFiber = null;
             $this->readDeadline = 0.0;
-            if ($this->readLoopIsNative) {
-                /** @var Loop $loop */
-                $loop->noteResume();
-            }
+            $loop->noteResume();
         }
     }
 

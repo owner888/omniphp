@@ -263,7 +263,7 @@ class Router
         self::$routes[] = $routeEntry;
 
         if ($params === []) {
-            if (!isset(self::$staticRouteMap[$method][$fullPath])) {
+            if (!isset(self::$staticRouteMap[$method][$fullPath]) && !str_contains($fullPath, '//') && strpbrk($fullPath, ".%\0") === false) {
                 self::$staticRouteMap[$method][$fullPath] = $routeEntry;
             }
         } else {
@@ -311,6 +311,17 @@ class Router
     {
         $method = $request->method;
         $rawPath = $request->path;
+
+        // 0. 极速 O(1) 静态路由短路（无静态文件/目录挂载时，静态路由表不含 // 或遍历字符，直接命中）
+        if (self::$staticFiles === [] && self::$staticRoutes === []) {
+            $fastStatic = self::$staticRouteMap[$method][$rawPath]
+                ?? ($method === 'HEAD' ? (self::$staticRouteMap['GET'][$rawPath] ?? null) : null)
+                ?? (self::$staticRouteMap['*'][$rawPath] ?? null);
+            if ($fastStatic !== null) {
+                return self::executeMatchedRoute($writer, $request, $fastStatic, []);
+            }
+        }
+
         $path = str_contains($rawPath, '//') ? (string) preg_replace('#/+#', '/', $rawPath) : $rawPath;
         
         // 安全检查：防止路径遍历攻击（纯 C 快速短路）
