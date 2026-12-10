@@ -103,28 +103,54 @@ class AsyncPostgresPdo extends PDO
         ?AbortSignal $signal = null,
     ): PostgresResult {
         $txConn = $this->currentTxConnection();
-        $isInsert = preg_match('/^\s*INSERT\s+INTO\b/i', $sql) === 1;
+        $firstChar = $sql !== '' ? $sql[0] : '';
+        $isInsert = ($firstChar === 'I' || $firstChar === 'i' || $firstChar <= ' ')
+            && preg_match('/^\s*INSERT\s+INTO\b/i', $sql) === 1;
         $capturedInsertId = null;
 
-        $result = ClientLoop::run(function () use ($txConn, $sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
-            $exec = static function (PostgresConnection $conn, bool $inTx) use ($sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
-                $res = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
-                if ($res->lastInsertId !== null && $res->lastInsertId !== '') {
-                    $capturedInsertId = $res->lastInsertId;
-                } elseif ($isInsert && $res->affectedRows > 0) {
-                    $capturedInsertId = self::fetchLastVal($conn, $inTx, $timeout, $signal);
-                }
-                return $res;
-            };
-
+        // Zero-closure fast path when already executing inside a Fiber
+        if (!ClientLoop::isForeignFiber() && Fiber::getCurrent() !== null) {
             if ($txConn !== null) {
-                return $exec($txConn, true);
+                $result = $txConn->query($sql, $params, $timeout, $signal, $paramTypes);
+                if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
+                    $capturedInsertId = $result->lastInsertId;
+                } elseif ($isInsert && $result->affectedRows > 0) {
+                    $capturedInsertId = self::fetchLastVal($txConn, true, $timeout, $signal);
+                }
+            } else {
+                $conn = $this->pool->acquire($signal);
+                try {
+                    $result = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
+                    if ($result->lastInsertId !== null && $result->lastInsertId !== '') {
+                        $capturedInsertId = $result->lastInsertId;
+                    } elseif ($isInsert && $result->affectedRows > 0) {
+                        $capturedInsertId = self::fetchLastVal($conn, false, $timeout, $signal);
+                    }
+                } finally {
+                    $this->pool->release($conn);
+                }
             }
-            return $this->pool->withConnection(
-                static fn (PostgresConnection $conn): PostgresResult => $exec($conn, false),
-                $signal,
-            );
-        });
+        } else {
+            $result = ClientLoop::run(function () use ($txConn, $sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
+                $exec = static function (PostgresConnection $conn, bool $inTx) use ($sql, $params, $paramTypes, $timeout, $signal, $isInsert, &$capturedInsertId): PostgresResult {
+                    $res = $conn->query($sql, $params, $timeout, $signal, $paramTypes);
+                    if ($res->lastInsertId !== null && $res->lastInsertId !== '') {
+                        $capturedInsertId = $res->lastInsertId;
+                    } elseif ($isInsert && $res->affectedRows > 0) {
+                        $capturedInsertId = self::fetchLastVal($conn, $inTx, $timeout, $signal);
+                    }
+                    return $res;
+                };
+
+                if ($txConn !== null) {
+                    return $exec($txConn, true);
+                }
+                return $this->pool->withConnection(
+                    static fn (PostgresConnection $conn): PostgresResult => $exec($conn, false),
+                    $signal,
+                );
+            });
+        }
 
         if ($capturedInsertId !== null && $capturedInsertId !== '') {
             $this->recordInsertId($capturedInsertId);

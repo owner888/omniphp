@@ -73,7 +73,7 @@ class QueryBuilder
      */
     private function escapeTableExpr(string $expr): string
     {
-        if (preg_match('/^\s*(\S+)\s+as\s+(\S+)\s*$/i', $expr, $m)) {
+        if (str_contains($expr, ' ') && preg_match('/^\s*(\S+)\s+as\s+(\S+)\s*$/i', $expr, $m)) {
             return $this->escapeId($m[1]) . ' AS ' . $this->escapeId($m[2]);
         }
         return $this->escapeId($expr);
@@ -141,8 +141,8 @@ class QueryBuilder
     {
         if ($expr === '*') return '*';
 
-        // 显式 ' as ' 分隔的 alias 形式
-        if (preg_match('/^\s*(.+?)\s+as\s+(\S+)\s*$/i', $expr, $m)) {
+        // 显式 ' as ' 分隔的 alias 形式（无空格时直接短路跳过正则）
+        if (str_contains($expr, ' ') && preg_match('/^\s*(.+?)\s+as\s+(\S+)\s*$/i', $expr, $m)) {
             $left  = trim($m[1]);
             $alias = $m[2];
             return $this->escapeColumn($left) . ' AS ' . $this->escapeId($alias);

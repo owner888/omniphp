@@ -20,6 +20,10 @@ use Owner888\Server\Http\ResponseWriter;
 class Router
 {
     private static array $routes = [];
+    /** @var array<string, array<string, array<string, mixed>>> O(1) 静态路由查找表 [$method][$path] */
+    private static array $staticRouteMap = [];
+    /** @var array<string, list<array<string, mixed>>> 按方法分桶的动态路由列表 */
+    private static array $dynamicRoutesByMethod = [];
     private static array $groups = [];
     private static array $middlewares = [];
     private static array $groupMiddlewares = [];
@@ -240,7 +244,7 @@ class Router
         }
         $middlewares = array_merge($middlewares, $routeMiddlewares);
         
-        self::$routes[] = [
+        $routeEntry = [
             'method' => $method,
             'path' => $fullPath,
             'pattern' => $pattern,
@@ -249,6 +253,16 @@ class Router
             'handler' => $handler,
             'middlewares' => $middlewares,
         ];
+
+        self::$routes[] = $routeEntry;
+
+        if ($params === []) {
+            if (!isset(self::$staticRouteMap[$method][$fullPath])) {
+                self::$staticRouteMap[$method][$fullPath] = $routeEntry;
+            }
+        } else {
+            self::$dynamicRoutesByMethod[$method][] = $routeEntry;
+        }
     }
     
     /**
@@ -260,15 +274,15 @@ class Router
     {
         $method = $request->method;
         $rawPath = $request->path;
-        $path = preg_replace('#/+#', '/', $rawPath);
+        $path = str_contains($rawPath, '//') ? (string) preg_replace('#/+#', '/', $rawPath) : $rawPath;
         
-        // 安全检查：防止路径遍历攻击
-        if (self::containsPathTraversal($path)) {
+        // 安全检查：防止路径遍历攻击（纯 C 快速短路）
+        if (strpbrk($path, ".%\0") !== false && self::containsPathTraversal($path)) {
             return ['error' => 'Invalid path', 'message' => 'Path traversal detected'];
         }
 
         // 1. 静态单文件快速匹配
-        if (isset(self::$staticFiles[$path])) {
+        if (self::$staticFiles !== [] && isset(self::$staticFiles[$path])) {
             $f = self::$staticFiles[$path];
             if (StaticServer::serveFile($writer, $request, $f['filepath'], $f['options'])) {
                 return null;
@@ -276,78 +290,116 @@ class Router
         }
 
         // 2. 静态目录匹配 (如 /static)
-        foreach (self::$staticRoutes as $st) {
-            if (StaticServer::serve($writer, $request, $st['prefix'], $st['dir'], $st['options'])) {
-                return null;
+        if (self::$staticRoutes !== []) {
+            foreach (self::$staticRoutes as $st) {
+                if (StaticServer::serve($writer, $request, $st['prefix'], $st['dir'], $st['options'])) {
+                    return null;
+                }
             }
         }
-        
-        foreach (self::$routes as $route) {
-            // 检查 HTTP 方法
-            // HEAD 复用 GET 路由（RFC 9110 §9.3.2）；handler 自行按 $ctx->method() 决定是否省略 body（如 SyncHandler::blobGet）
-            $routeMethod = $route['method'];
-            if ($routeMethod !== '*' && $routeMethod !== $method && !($method === 'HEAD' && $routeMethod === 'GET')) {
-                continue;
-            }
-            
-            // 检查路径匹配
-            if (preg_match($route['pattern'], $path, $matches)) {
-                // 提取并验证路径参数
-                $params = [];
-                array_shift($matches); // 移除完整匹配
-                
-                foreach ($route['params'] as $index => $paramName) {
-                    $value = $matches[$index] ?? null;
-                    
-                    if ($value === null) {
-                        continue;
-                    }
-                    
-                    // 对参数值进行安全清理
-                    $value = self::sanitizeParam($value, $route['types'][$paramName] ?? 'any');
-                    
-                    $params[$paramName] = $value;
-                }
-                
-                // 创建 Context (支持自定义子类与工厂扩展)
-                $ctx = self::createContext($writer, $request, $params);
-                
-                // 合并全局中间件和路由中间件
-                $middlewares = array_merge(self::$middlewares, $route['middlewares'] ?? []);
-                
-                // 构建中间件管道
-                $handler = $route['handler'];
-                $pipeline = self::buildPipeline($middlewares, function($ctx) use ($handler) {
-                    // 支持数组格式 [Class::class, 'method']
-                    if (is_array($handler)) {
-                        [$class, $method] = $handler;
-                        if (is_string($class)) {
-                            $class = new $class();
+
+        // 3. O(1) 静态路由快速匹配（无 {param} 占位符）
+        $matchedRoute = self::$staticRouteMap[$method][$path]
+            ?? ($method === 'HEAD' ? (self::$staticRouteMap['GET'][$path] ?? null) : null)
+            ?? (self::$staticRouteMap['*'][$path] ?? null);
+
+        if ($matchedRoute !== null) {
+            return self::executeMatchedRoute($writer, $request, $matchedRoute, []);
+        }
+
+        // 4. 动态路由按 HTTP 方法分桶匹配
+        $buckets = [];
+        if (isset(self::$dynamicRoutesByMethod[$method])) {
+            $buckets[] = self::$dynamicRoutesByMethod[$method];
+        }
+        if ($method === 'HEAD' && isset(self::$dynamicRoutesByMethod['GET'])) {
+            $buckets[] = self::$dynamicRoutesByMethod['GET'];
+        }
+        if (isset(self::$dynamicRoutesByMethod['*'])) {
+            $buckets[] = self::$dynamicRoutesByMethod['*'];
+        }
+
+        foreach ($buckets as $routes) {
+            foreach ($routes as $route) {
+                if (preg_match($route['pattern'], $path, $matches)) {
+                    $params = [];
+                    foreach ($route['params'] as $index => $paramName) {
+                        $value = $matches[$index + 1] ?? null;
+                        if ($value === null) {
+                            continue;
                         }
-                        return $class->$method($ctx);
+                        $params[$paramName] = self::sanitizeParam($value, $route['types'][$paramName] ?? 'any');
                     }
-                    
-                    // 调用闭包或函数
-                    return $handler($ctx);
-                });
-                
-                // 执行中间件管道（捕获异常）
-                try {
-                    return $pipeline($ctx);
-                } catch (\Throwable $e) {
-                    // 使用异常处理器：返回 Response 交给 handleHttpRequest 发送，
-                    // access log 按 Response 真实状态码记录（而不是 null 分支的 200）
-                    if (self::$exceptionHandler) {
-                        return self::$exceptionHandler->handle($e, $ctx);
-                    }
-                    // 如果没有异常处理器，重新抛出
-                    throw $e;
+
+                    return self::executeMatchedRoute($writer, $request, $route, $params);
                 }
             }
         }
         
         // 未找到路由
         return ['error' => 'Not Found', 'path' => $path];
+    }
+
+    /**
+     * 执行已命中的路由（无中间件时走零闭包直调快路径）
+     *
+     * @param array<string, mixed> $route
+     * @param array<string, mixed> $params
+     */
+    private static function executeMatchedRoute(
+        ResponseWriter $writer,
+        ServerRequest $request,
+        array $route,
+        array $params,
+    ): mixed {
+        $ctx = self::createContext($writer, $request, $params);
+        $handler = $route['handler'];
+        $routeMiddlewares = $route['middlewares'];
+
+        if (self::$middlewares === [] && $routeMiddlewares === []) {
+            try {
+                if ($handler instanceof \Closure) {
+                    return $handler($ctx);
+                }
+                if (is_array($handler)) {
+                    [$class, $action] = $handler;
+                    if (is_string($class)) {
+                        $class = new $class();
+                    }
+                    return $class->$action($ctx);
+                }
+                return $handler($ctx);
+            } catch (\Throwable $e) {
+                if (self::$exceptionHandler) {
+                    return self::$exceptionHandler->handle($e, $ctx);
+                }
+                throw $e;
+            }
+        }
+
+        $middlewares = self::$middlewares === []
+            ? $routeMiddlewares
+            : ($routeMiddlewares === [] ? self::$middlewares : array_merge(self::$middlewares, $routeMiddlewares));
+
+        $pipeline = self::buildPipeline($middlewares, static function ($ctx) use ($handler) {
+            if (is_array($handler)) {
+                [$class, $action] = $handler;
+                if (is_string($class)) {
+                    $class = new $class();
+                }
+                return $class->$action($ctx);
+            }
+            return $handler($ctx);
+        });
+
+        try {
+            return $pipeline($ctx);
+        } catch (\Throwable $e) {
+            if (self::$exceptionHandler) {
+                return self::$exceptionHandler->handle($e, $ctx);
+            }
+            throw $e;
+        }
     }
     
     /**
@@ -439,6 +491,8 @@ class Router
     public static function clear(): void
     {
         self::$routes = [];
+        self::$staticRouteMap = [];
+        self::$dynamicRoutesByMethod = [];
         self::$groups = [];
         self::$middlewares = [];
         self::$groupMiddlewares = [];

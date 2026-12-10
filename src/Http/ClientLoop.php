@@ -20,10 +20,14 @@ final class ClientLoop
         self::$foreignFiber = $enabled;
     }
 
+    public static function isForeignFiber(): bool
+    {
+        return self::$foreignFiber ??= (getenv('OMNIPHP_FOREIGN_FIBER') === '1');
+    }
+
     public static function run(Closure $callback): mixed
     {
-        $foreign = self::$foreignFiber ?? (getenv('OMNIPHP_FOREIGN_FIBER') === '1');
-        if (!$foreign && Fiber::getCurrent() !== null) {
+        if (!self::isForeignFiber() && Fiber::getCurrent() !== null) {
             return $callback();
         }
 

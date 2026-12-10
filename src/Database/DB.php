@@ -32,6 +32,9 @@ class DB
     /** @var float 慢查询阈值（秒），超过则记录警告日志。默认 1 秒 */
     protected static float $slowThreshold = 1.0;
     
+    /** @var array<string, array<string, string>> 按驱动缓存已转义标识符（有界 512 项） */
+    protected static array $escapedIdentifierCache = [];
+
     /** @var int 查询日志最大条数（防止内存泄漏） */
     protected static int $maxLogSize = 1000;
     
@@ -301,6 +304,10 @@ class DB
     public static function escapeIdentifier(string $identifier, ?PDO $pdo = null): string
     {
         $driver = ($pdo ?? self::connection())->getAttribute(PDO::ATTR_DRIVER_NAME);
+        if (isset(self::$escapedIdentifierCache[$driver][$identifier])) {
+            return self::$escapedIdentifierCache[$driver][$identifier];
+        }
+
         $quote = static fn (string $part): string => match ($driver) {
             'mysql' => "`{$part}`",           // MySQL 使用反引号
             'pgsql' => "\"{$part}\"",         // PostgreSQL 使用双引号
@@ -314,12 +321,17 @@ class DB
                 array_map(static fn (string $p): string => (string) preg_replace('/[^a-zA-Z0-9_]/', '', $p), explode('.', $identifier)),
                 static fn (string $p): bool => $p !== '',
             );
-            return implode('.', array_map($quote, $parts));
+            $escaped = implode('.', array_map($quote, $parts));
+        } else {
+            // 移除危险字符，只允许字母、数字、下划线
+            $clean = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
+            $escaped = $quote($clean);
         }
 
-        // 移除危险字符，只允许字母、数字、下划线
-        $clean = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
-        return $quote($clean);
+        if (count(self::$escapedIdentifierCache[$driver] ?? []) < 512) {
+            self::$escapedIdentifierCache[$driver][$identifier] = $escaped;
+        }
+        return $escaped;
     }
     
     /**

@@ -31,19 +31,10 @@ class Context
     private ?array $cachedPost = null;
     /** @var ?array<string, mixed> */
     private ?array $cachedFiles = null;
-    /** @var list<string> 自动创建的 multipart 临时文件，请求结束后如未被移动则清理 */
-    private array $tempUploadFiles = [];
+    /** @var ?object 延迟创建的临时上传文件清理守卫（普通请求零 __destruct 开销） */
+    private ?object $tempUploadGuard = null;
     /** @var ?array<string, string> */
     private ?array $cachedCookies = null;
-
-    public function __destruct()
-    {
-        foreach ($this->tempUploadFiles as $tmpFile) {
-            if (is_file($tmpFile)) {
-                unlink($tmpFile);
-            }
-        }
-    }
 
     public function __construct(
         ResponseWriter $writer,
@@ -658,7 +649,19 @@ class Context
                     continue;
                 }
                 file_put_contents($tmpPath, $body);
-                $this->tempUploadFiles[] = $tmpPath;
+                $this->tempUploadGuard ??= new class () {
+                    /** @var list<string> */
+                    public array $files = [];
+                    public function __destruct()
+                    {
+                        foreach ($this->files as $tmpFile) {
+                            if (is_file($tmpFile)) {
+                                unlink($tmpFile);
+                            }
+                        }
+                    }
+                };
+                $this->tempUploadGuard->files[] = $tmpPath;
                 $fileInfo = [
                     'name'     => $fileName,
                     'tmp_name' => $tmpPath,

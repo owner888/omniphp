@@ -35,7 +35,7 @@
         "owner888/php-http": "^1.2",
         "owner888/php-mysql": "^1.0",
         "owner888/php-redis": "^1.1.1",
-        "owner888/php-server": "^0.6.5"
+        "owner888/php-server": "^0.7.0"
     },
     "require-dev": {
         "phpunit/phpunit": "^11.5"

@@ -4,9 +4,12 @@ declare(strict_types=1);
 
 namespace OmniPHP\Database\Postgres;
 
+use Fiber;
 use Owner888\Async\AbortSignal;
+use Owner888\Async\AsyncError;
 use Owner888\Async\Deferred;
 use Owner888\Async\Loop;
+use Owner888\Async\Scheduler;
 use PDO;
 use PDOException;
 use PgSql\Connection as PgHandle;
@@ -27,6 +30,19 @@ final class PostgresConnection
     private mixed $socket;
     private float $lastUsedAt;
     private bool $closed = false;
+    private bool $dirty = false;
+    /** @var array<string, string> Per-connection libpq prepared statement cache (sql => stmtName) */
+    private array $preparedStatements = [];
+    private int $stmtSeq = 0;
+    private const int MAX_PREPARED_STATEMENTS = 128;
+
+    /** Persistent libpq socket read watcher + reusable timeout timer (zero kevent/timer churn per query) */
+    private ?string $readWatcher = null;
+    private ?Scheduler $readWatcherLoop = null;
+    private ?Fiber $readFiber = null;
+    private ?string $readTimer = null;
+    private float $readTimerAt = 0.0;
+    private float $readDeadline = 0.0;
 
     /**
      * @param resource $socket
@@ -147,17 +163,83 @@ final class PostgresConnection
         $effectiveTimeout = $timeout ?? $this->config->queryTimeout;
         $deadline = microtime(true) + $effectiveTimeout;
 
-        // Drain any stale results before dispatching a new query
-        while (@pg_get_result($handle) !== false) {
-            // discard
+        // Only drain stale results if a previous command exited abnormally
+        if ($this->dirty) {
+            while (@pg_get_result($handle) !== false) {
+                // discard
+            }
+            $this->dirty = false;
         }
 
-        if ($params === []) {
-            $sent = @pg_send_query($handle, $sql);
-        } else {
-            $encoded = $this->encodeParams($handle, $params, $paramTypes);
-            $sent = @pg_send_query_params($handle, $sql, $encoded);
+        // Use per-connection libpq prepared statements for single-statement parameterized or SELECT queries
+        // so PostgreSQL skips SQL parse/analyze/plan on repeated executions (matching pgx / tokio-postgres).
+        $encoded = $params === [] ? [] : $this->encodeParams($handle, $params, $paramTypes);
+        $canPrepare = !str_contains($sql, ';')
+            && ($params !== [] || strncasecmp(ltrim($sql), 'SELECT ', 7) === 0);
+
+        if ($canPrepare) {
+            $stmtName = $this->preparedStatements[$sql] ?? null;
+            if ($stmtName === null && count($this->preparedStatements) < self::MAX_PREPARED_STATEMENTS) {
+                $candidate = 'omni_s' . (++$this->stmtSeq);
+                $this->dirty = true;
+                if (!@pg_send_prepare($handle, $candidate, $sql)) {
+                    $err = @pg_last_error($handle) ?: 'Failed to prepare PostgreSQL statement';
+                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                        $this->close();
+                    }
+                    throw self::makePdoException('08006', $err);
+                }
+                $prepResults = $this->awaitResults($handle, $socket, $deadline, $effectiveTimeout, $signal);
+                $this->dirty = false;
+                $this->assertNoResultErrors($handle, $prepResults);
+                $this->preparedStatements[$sql] = $candidate;
+                $stmtName = $candidate;
+            }
+
+            if ($stmtName !== null) {
+                $this->dirty = true;
+                if (!@pg_send_execute($handle, $stmtName, $encoded)) {
+                    $err = @pg_last_error($handle) ?: 'Failed to execute prepared PostgreSQL statement';
+                    if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+                        $this->close();
+                    }
+                    throw self::makePdoException('08006', $err);
+                }
+                $results = $this->awaitResults($handle, $socket, $deadline, $effectiveTimeout, $signal);
+                $this->dirty = false;
+                $this->lastUsedAt = microtime(true);
+
+                // Transparently recover if schema DDL invalidated a cached plan (0A000) or statement disappeared (26000)
+                if ($this->shouldEvictPreparedPlan($handle, $results)) {
+                    unset($this->preparedStatements[$sql]);
+                    return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal);
+                }
+
+                $lastSuccess = $this->assertNoResultErrors($handle, $results);
+                return $lastSuccess instanceof PgResult ? self::decodeResult($lastSuccess) : new PostgresResult();
+            }
         }
+
+        return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal);
+    }
+
+    /**
+     * @param resource $socket
+     * @param list<string|null> $encoded
+     */
+    private function sendUnpreparedQuery(
+        PgHandle $handle,
+        mixed $socket,
+        string $sql,
+        array $encoded,
+        float $deadline,
+        float $effectiveTimeout,
+        ?AbortSignal $signal,
+    ): PostgresResult {
+        $this->dirty = true;
+        $sent = $encoded === []
+            ? @pg_send_query($handle, $sql)
+            : @pg_send_query_params($handle, $sql, $encoded);
 
         if (!$sent) {
             $err = @pg_last_error($handle) ?: 'Failed to send PostgreSQL query';
@@ -167,7 +249,25 @@ final class PostgresConnection
             throw self::makePdoException('08006', $err);
         }
 
-        // Wait until the backend finishes sending the full response without blocking the event loop
+        $results = $this->awaitResults($handle, $socket, $deadline, $effectiveTimeout, $signal);
+        $this->dirty = false;
+        $this->lastUsedAt = microtime(true);
+
+        $lastSuccess = $this->assertNoResultErrors($handle, $results);
+        return $lastSuccess instanceof PgResult ? self::decodeResult($lastSuccess) : new PostgresResult();
+    }
+
+    /**
+     * @param resource $socket
+     * @return list<PgResult>
+     */
+    private function awaitResults(
+        PgHandle $handle,
+        mixed $socket,
+        float $deadline,
+        float $effectiveTimeout,
+        ?AbortSignal $signal,
+    ): array {
         try {
             while (pg_connection_busy($handle)) {
                 $remaining = $deadline - microtime(true);
@@ -176,7 +276,11 @@ final class PostgresConnection
                     throw self::makePdoException('57014', "PostgreSQL query timed out after {$effectiveTimeout}s");
                 }
 
-                self::waitSocket($socket, false, $remaining, $signal);
+                if ($signal === null) {
+                    $this->awaitReadableFast($remaining, $deadline);
+                } else {
+                    self::waitSocket($socket, false, $remaining, $signal);
+                }
 
                 if (!@pg_consume_input($handle)) {
                     $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
@@ -190,29 +294,45 @@ final class PostgresConnection
             }
             throw $e;
         } catch (\Throwable $e) {
-            // Cancelled via AbortSignal or loop interruption
             $this->cancelAndDrain($handle);
             throw self::makePdoException('57014', 'PostgreSQL query canceled: ' . $e->getMessage(), $e);
         }
 
-        // Collect all results (libpq requires draining pg_get_result until false)
         $results = [];
         while (($res = @pg_get_result($handle)) instanceof PgResult) {
             $results[] = $res;
         }
 
-        $this->lastUsedAt = microtime(true);
-
-        if ($results === []) {
-            if (pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
-                $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
-                $this->close();
-                throw self::makePdoException('08006', $err);
-            }
-            return new PostgresResult();
+        if ($results === [] && pg_connection_status($handle) !== PGSQL_CONNECTION_OK) {
+            $err = @pg_last_error($handle) ?: 'Lost connection to PostgreSQL server';
+            $this->close();
+            throw self::makePdoException('08006', $err);
         }
 
-        // Inspect errors first across all result frames; keep the last successful frame
+        return $results;
+    }
+
+    /** @param list<PgResult> $results */
+    private function shouldEvictPreparedPlan(PgHandle $handle, array $results): bool
+    {
+        if (@pg_transaction_status($handle) === PGSQL_TRANSACTION_INERROR) {
+            return false;
+        }
+        foreach ($results as $res) {
+            $status = pg_result_status($res);
+            if ($status === PGSQL_FATAL_ERROR) {
+                $sqlState = (string) pg_result_error_field($res, PGSQL_DIAG_SQLSTATE);
+                if ($sqlState === '0A000' || $sqlState === '26000') {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** @param list<PgResult> $results */
+    private function assertNoResultErrors(PgHandle $handle, array $results): ?PgResult
+    {
         $lastSuccess = null;
         foreach ($results as $res) {
             $status = pg_result_status($res);
@@ -228,12 +348,7 @@ final class PostgresConnection
             }
             $lastSuccess = $res;
         }
-
-        if (!$lastSuccess instanceof PgResult) {
-            return new PostgresResult();
-        }
-
-        return self::decodeResult($lastSuccess);
+        return $lastSuccess;
     }
 
     public function beginTransaction(): void
@@ -312,6 +427,23 @@ final class PostgresConnection
             return;
         }
         $this->closed = true;
+        $this->preparedStatements = [];
+        if ($this->readWatcher !== null && $this->readWatcherLoop !== null) {
+            $this->readWatcherLoop->cancel($this->readWatcher);
+            $this->readWatcher = null;
+        }
+        if ($this->readTimer !== null && $this->readWatcherLoop !== null) {
+            $this->readWatcherLoop->cancel($this->readTimer);
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+        }
+        $this->readWatcherLoop = null;
+        $waiter = $this->readFiber;
+        $this->readFiber = null;
+        $this->readDeadline = 0.0;
+        if ($waiter !== null && $waiter->isSuspended()) {
+            $waiter->throw(self::makePdoException('08006', 'PostgreSQL connection closed'));
+        }
         $handle = $this->handle;
         $this->handle = null;
         $this->socket = null;
@@ -375,25 +507,40 @@ final class PostgresConnection
         }
 
         $columns = [];
-        $types = [];
+        $castCols = [];
         for ($i = 0; $i < $numFields; $i++) {
-            $columns[$i] = (string) pg_field_name($res, $i);
-            $types[$i] = (string) pg_field_type($res, $i);
+            $name = (string) pg_field_name($res, $i);
+            $type = (string) pg_field_type($res, $i);
+            $columns[$i] = $name;
+            if ($type === 'int2' || $type === 'int4' || $type === 'int8' || $type === 'oid'
+                || $type === 'float4' || $type === 'float8' || $type === 'bool' || $type === 'bytea') {
+                $castCols[$name] = $type;
+            }
         }
 
         $numRows = pg_num_rows($res);
-        $rows = [];
-        for ($r = 0; $r < $numRows; $r++) {
-            $rawRow = pg_fetch_row($res, $r);
-            if (!is_array($rawRow)) {
-                continue;
+        if ($numRows === 0) {
+            return new PostgresResult([], $affected, null, $columns);
+        }
+
+        $rows = pg_fetch_all($res, PGSQL_ASSOC);
+        if (!is_array($rows)) {
+            $rows = [];
+        } elseif ($castCols !== []) {
+            foreach ($rows as &$row) {
+                foreach ($castCols as $colName => $colType) {
+                    $val = $row[$colName];
+                    if ($val !== null) {
+                        $row[$colName] = match ($colType) {
+                            'int2', 'int4', 'int8', 'oid' => (int) $val,
+                            'float4', 'float8' => (float) $val,
+                            'bool' => $val === 't' || $val === 'true' || $val === '1',
+                            'bytea' => pg_unescape_bytea($val),
+                        };
+                    }
+                }
             }
-            $assoc = [];
-            for ($i = 0; $i < $numFields; $i++) {
-                $val = $rawRow[$i];
-                $assoc[$columns[$i]] = self::castPgValue($val, $types[$i]);
-            }
-            $rows[] = $assoc;
+            unset($row);
         }
 
         // Capture RETURNING id (single-row INSERT ... RETURNING id or single scalar column)
@@ -438,6 +585,92 @@ final class PostgresConnection
         @pg_cancel_query($handle);
         // Close the connection rather than risk leaving an unread/aborted protocol frame in the pool
         $this->close();
+    }
+
+    /**
+     * Zero-allocation persistent-watcher read suspend on the libpq socket.
+     * Avoids kevent(EV_ADD/EV_DELETE) + Deferred/Future + timer churn on every query.
+     */
+    private function awaitReadableFast(float $timeout, float $deadline): void
+    {
+        $fiber = Fiber::getCurrent();
+        if ($fiber === null) {
+            throw new AsyncError('PostgresConnection::query() must run inside a coroutine');
+        }
+
+        $loop = Loop::scheduler();
+        if ($this->readWatcherLoop !== $loop) {
+            $this->readWatcher = null;
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+            $this->readWatcherLoop = $loop;
+        }
+
+        if ($this->readWatcher === null) {
+            $this->readWatcher = $loop->onReadable($this->socket, function () use ($loop): void {
+                $waiter = $this->readFiber;
+                if ($waiter === null) {
+                    if ($this->readWatcher !== null) {
+                        $loop->cancel($this->readWatcher);
+                        $this->readWatcher = null;
+                    }
+                    return;
+                }
+                $this->readFiber = null;
+                $this->readDeadline = 0.0;
+                if ($waiter->isSuspended()) {
+                    $waiter->resume();
+                }
+            });
+        }
+
+        $effectiveDelay = max(0.001, $timeout);
+        $this->readDeadline = $deadline;
+        if ($this->readTimer === null || $deadline < $this->readTimerAt) {
+            if ($this->readTimer !== null) {
+                $loop->cancel($this->readTimer);
+                $this->readTimer = null;
+            }
+            $this->armReadTimer($loop, $effectiveDelay, $deadline);
+        }
+
+        $this->readFiber = $fiber;
+        if ($loop instanceof Loop) {
+            $loop->noteSuspend();
+        }
+        try {
+            Fiber::suspend();
+        } finally {
+            $this->readFiber = null;
+            $this->readDeadline = 0.0;
+            if ($loop instanceof Loop) {
+                $loop->noteResume();
+            }
+        }
+    }
+
+    private function armReadTimer(Scheduler $loop, float $delay, float $targetAt): void
+    {
+        $this->readTimerAt = $targetAt;
+        $this->readTimer = $loop->delay($delay, function () use ($loop): void {
+            $this->readTimer = null;
+            $this->readTimerAt = 0.0;
+            $waiter = $this->readFiber;
+            if ($waiter === null || $this->readDeadline <= 0.0) {
+                return;
+            }
+            $now = microtime(true);
+            $remaining = $this->readDeadline - $now;
+            if ($remaining > 0.001) {
+                $this->armReadTimer($loop, $remaining, $this->readDeadline);
+                return;
+            }
+            $this->readFiber = null;
+            $this->readDeadline = 0.0;
+            if ($waiter->isSuspended()) {
+                $waiter->throw(self::makePdoException('57014', 'PostgreSQL I/O timed out'));
+            }
+        });
     }
 
     /**

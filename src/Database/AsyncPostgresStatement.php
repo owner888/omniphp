@@ -29,6 +29,9 @@ class AsyncPostgresStatement extends PDOStatement
     private int $cursor = 0;
     private int $defaultFetchMode = PDO::FETCH_ASSOC;
 
+    /** @var array<string, array{0: string, 1: int}> Bounded cache for positional `?` SQL translation */
+    private static array $positionalSqlCache = [];
+
     public function __construct(
         private readonly AsyncPostgresPdo $pdo,
         private readonly string $sql,
@@ -96,10 +99,17 @@ class AsyncPostgresStatement extends PDOStatement
         if ($this->result === null) {
             return [];
         }
-        $rows = array_slice($this->result->rows, $this->cursor);
-        $this->cursor = count($this->result->rows);
 
         $effectiveMode = $mode === PDO::FETCH_DEFAULT ? $this->defaultFetchMode : $mode;
+
+        // Zero-copy fast path for the 99% FETCH_ASSOC case
+        if ($effectiveMode === PDO::FETCH_ASSOC && $this->cursor === 0) {
+            $this->cursor = count($this->result->rows);
+            return $this->result->rows;
+        }
+
+        $rows = array_slice($this->result->rows, $this->cursor);
+        $this->cursor = count($this->result->rows);
 
         if ($effectiveMode === PDO::FETCH_COLUMN) {
             $colIndex = isset($args[0]) ? (int) $args[0] : 0;
@@ -204,6 +214,15 @@ class AsyncPostgresStatement extends PDOStatement
                 if (isset($types[$k])) {
                     $namedTypes[$clean] = $types[$k];
                 }
+            }
+        }
+
+        // Fast cache lookup for repeated positional `?` queries (avoids per-char SQL scanning)
+        if (!$hasNamed && $types === [] && isset(self::$positionalSqlCache[$sql])) {
+            [$cachedSql, $expectedCount] = self::$positionalSqlCache[$sql];
+            $values = array_is_list($params) ? $params : array_values($params);
+            if (count($values) === $expectedCount) {
+                return [$cachedSql, $values, []];
             }
         }
 
@@ -405,6 +424,10 @@ class AsyncPostgresStatement extends PDOStatement
 
             $out .= $ch;
             $i++;
+        }
+
+        if (!$hasNamed && $types === [] && $posCursor === count($posSource) && count(self::$positionalSqlCache) < 512) {
+            self::$positionalSqlCache[$sql] = [$out, $posCursor];
         }
 
         return [$out, $outParams, $outTypes];
