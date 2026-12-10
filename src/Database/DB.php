@@ -304,6 +304,11 @@ class DB
     public static function escapeIdentifier(string $identifier, ?PDO $pdo = null): string
     {
         $driver = ($pdo ?? self::connection())->getAttribute(PDO::ATTR_DRIVER_NAME);
+        return self::escapeIdentifierForDriver($identifier, (string) $driver);
+    }
+
+    public static function escapeIdentifierForDriver(string $identifier, string $driver): string
+    {
         if (isset(self::$escapedIdentifierCache[$driver][$identifier])) {
             return self::$escapedIdentifierCache[$driver][$identifier];
         }

@@ -23,6 +23,7 @@ use OmniPHP\Logger;
 class QueryBuilder
 {
     private PDO $pdo;
+    private string $driver;
     private string $table;
     private array $select = ['*'];
     private array $selectBindings = [];
@@ -44,6 +45,7 @@ class QueryBuilder
     public function __construct(PDO $pdo, string $table)
     {
         $this->pdo = $pdo;
+        $this->driver = (string) $pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
         $this->table = $this->escapeTableExpr($table);
     }
 
@@ -55,7 +57,7 @@ class QueryBuilder
      */
     private function escapeId(string $identifier): string
     {
-        return DB::escapeIdentifier($identifier, $this->pdo);
+        return DB::escapeIdentifierForDriver($identifier, $this->driver);
     }
 
     /**
@@ -89,17 +91,17 @@ class QueryBuilder
      */
     public function select(array|string ...$columns): self
     {
-        $flat = [];
+        $escaped = [];
         foreach ($columns as $col) {
             if (is_array($col)) {
                 foreach ($col as $c) {
-                    $flat[] = (string) $c;
+                    $escaped[] = $this->escapeColumnExpr((string) $c);
                 }
             } else {
-                $flat[] = $col;
+                $escaped[] = $this->escapeColumnExpr($col);
             }
         }
-        $this->select = $flat === [] ? ['*'] : array_map(fn($c) => $this->escapeColumnExpr($c), $flat);
+        $this->select = $escaped === [] ? ['*'] : $escaped;
         $this->selectBindings = [];
         return $this;
     }
@@ -1109,6 +1111,38 @@ class QueryBuilder
         $cols = is_array($columns) ? $columns : [$columns];
         if ($cols !== ['*'] && $this->select === ['*']) {
             $this->select($cols);
+        }
+
+        // Fast path for native async PostgreSQL driver: skip closure + AsyncPostgresStatement allocation
+        if ($this->pdo instanceof AsyncPostgresPdo) {
+            $start = microtime(true);
+            $sql = $this->buildSelectSql();
+            $this->lastExecutedSql = $sql;
+            [$pgSql, $positional, $positionalTypes] = AsyncPostgresStatement::translateParameters($sql, $this->bindings);
+            try {
+                $rows = $this->pdo->runQuery($pgSql, $positional, $positionalTypes)->rows;
+                DB::logQuery($sql, $this->bindings, microtime(true) - $start);
+                return $rows;
+            } catch (\PDOException $e) {
+                $isDefaultDb = DB::isInitialized() && $this->pdo === DB::connection();
+                if ($isDefaultDb && !DB::inTransaction() && DB::isConnectionError($e)) {
+                    Logger::warning("[DB] QueryBuilder: connection lost, reconnecting...");
+                    DB::reconnect();
+                    $this->pdo = DB::connection();
+                    $start = microtime(true);
+                    $rows = $this->pdo instanceof AsyncPostgresPdo
+                        ? $this->pdo->runQuery($pgSql, $positional, $positionalTypes)->rows
+                        : (function () use ($sql): array {
+                            $stmt = $this->pdo->prepare($sql);
+                            $stmt->execute($this->bindings);
+                            return $stmt->fetchAll();
+                        })();
+                    DB::logQuery($sql, $this->bindings, microtime(true) - $start);
+                    return $rows;
+                }
+                DB::logQuery('FAILED: ' . $sql, $this->bindings, microtime(true) - $start);
+                throw $e;
+            }
         }
 
         return $this->executeQuery(function() {

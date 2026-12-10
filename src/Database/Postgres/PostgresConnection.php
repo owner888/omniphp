@@ -33,6 +33,8 @@ final class PostgresConnection
     private bool $dirty = false;
     /** @var array<string, string> Per-connection libpq prepared statement cache (sql => stmtName) */
     private array $preparedStatements = [];
+    /** @var array<string, array{0: list<string>, 1: array<string, string>}> Cached result column names & cast types per stmtName */
+    private array $stmtMeta = [];
     private int $stmtSeq = 0;
     private const int MAX_PREPARED_STATEMENTS = 128;
 
@@ -211,12 +213,12 @@ final class PostgresConnection
 
                 // Transparently recover if schema DDL invalidated a cached plan (0A000) or statement disappeared (26000)
                 if ($this->shouldEvictPreparedPlan($handle, $results)) {
-                    unset($this->preparedStatements[$sql]);
+                    unset($this->preparedStatements[$sql], $this->stmtMeta[$stmtName]);
                     return $this->sendUnpreparedQuery($handle, $socket, $sql, $encoded, $deadline, $effectiveTimeout, $signal);
                 }
 
                 $lastSuccess = $this->assertNoResultErrors($handle, $results);
-                return $lastSuccess instanceof PgResult ? self::decodeResult($lastSuccess) : new PostgresResult();
+                return $lastSuccess instanceof PgResult ? $this->decodeResult($lastSuccess, $stmtName) : new PostgresResult();
             }
         }
 
@@ -254,7 +256,7 @@ final class PostgresConnection
         $this->lastUsedAt = microtime(true);
 
         $lastSuccess = $this->assertNoResultErrors($handle, $results);
-        return $lastSuccess instanceof PgResult ? self::decodeResult($lastSuccess) : new PostgresResult();
+        return $lastSuccess instanceof PgResult ? $this->decodeResult($lastSuccess) : new PostgresResult();
     }
 
     /**
@@ -428,6 +430,7 @@ final class PostgresConnection
         }
         $this->closed = true;
         $this->preparedStatements = [];
+        $this->stmtMeta = [];
         if ($this->readWatcher !== null && $this->readWatcherLoop !== null) {
             $this->readWatcherLoop->cancel($this->readWatcher);
             $this->readWatcher = null;
@@ -497,7 +500,7 @@ final class PostgresConnection
         return $encoded;
     }
 
-    private static function decodeResult(PgResult $res): PostgresResult
+    private function decodeResult(PgResult $res, ?string $stmtName = null): PostgresResult
     {
         $numFields = pg_num_fields($res);
         $affected = pg_affected_rows($res);
@@ -506,15 +509,22 @@ final class PostgresConnection
             return new PostgresResult([], $affected, null, []);
         }
 
-        $columns = [];
-        $castCols = [];
-        for ($i = 0; $i < $numFields; $i++) {
-            $name = (string) pg_field_name($res, $i);
-            $type = (string) pg_field_type($res, $i);
-            $columns[$i] = $name;
-            if ($type === 'int2' || $type === 'int4' || $type === 'int8' || $type === 'oid'
-                || $type === 'float4' || $type === 'float8' || $type === 'bool' || $type === 'bytea') {
-                $castCols[$name] = $type;
+        if ($stmtName !== null && isset($this->stmtMeta[$stmtName]) && count($this->stmtMeta[$stmtName][0]) === $numFields) {
+            [$columns, $castCols] = $this->stmtMeta[$stmtName];
+        } else {
+            $columns = [];
+            $castCols = [];
+            for ($i = 0; $i < $numFields; $i++) {
+                $name = (string) pg_field_name($res, $i);
+                $type = (string) pg_field_type($res, $i);
+                $columns[$i] = $name;
+                if ($type === 'int2' || $type === 'int4' || $type === 'int8' || $type === 'oid'
+                    || $type === 'float4' || $type === 'float8' || $type === 'bool' || $type === 'bytea') {
+                    $castCols[$name] = $type;
+                }
+            }
+            if ($stmtName !== null) {
+                $this->stmtMeta[$stmtName] = [$columns, $castCols];
             }
         }
 
@@ -523,24 +533,46 @@ final class PostgresConnection
             return new PostgresResult([], $affected, null, $columns);
         }
 
-        $rows = pg_fetch_all($res, PGSQL_ASSOC);
-        if (!is_array($rows)) {
-            $rows = [];
-        } elseif ($castCols !== []) {
-            foreach ($rows as &$row) {
-                foreach ($castCols as $colName => $colType) {
-                    $val = $row[$colName];
-                    if ($val !== null) {
-                        $row[$colName] = match ($colType) {
-                            'int2', 'int4', 'int8', 'oid' => (int) $val,
-                            'float4', 'float8' => (float) $val,
-                            'bool' => $val === 't' || $val === 'true' || $val === '1',
-                            'bytea' => pg_unescape_bytea($val),
-                        };
+        if ($numRows === 1) {
+            $row = pg_fetch_assoc($res, 0);
+            if (!is_array($row)) {
+                $rows = [];
+            } else {
+                if ($castCols !== []) {
+                    foreach ($castCols as $colName => $colType) {
+                        $val = $row[$colName];
+                        if ($val !== null) {
+                            $row[$colName] = match ($colType) {
+                                'int2', 'int4', 'int8', 'oid' => (int) $val,
+                                'float4', 'float8' => (float) $val,
+                                'bool' => $val === 't' || $val === 'true' || $val === '1',
+                                'bytea' => pg_unescape_bytea($val),
+                            };
+                        }
                     }
                 }
+                $rows = [$row];
             }
-            unset($row);
+        } else {
+            $rows = pg_fetch_all($res, PGSQL_ASSOC);
+            if (!is_array($rows)) {
+                $rows = [];
+            } elseif ($castCols !== []) {
+                foreach ($rows as &$row) {
+                    foreach ($castCols as $colName => $colType) {
+                        $val = $row[$colName];
+                        if ($val !== null) {
+                            $row[$colName] = match ($colType) {
+                                'int2', 'int4', 'int8', 'oid' => (int) $val,
+                                'float4', 'float8' => (float) $val,
+                                'bool' => $val === 't' || $val === 'true' || $val === '1',
+                                'bytea' => pg_unescape_bytea($val),
+                            };
+                        }
+                    }
+                }
+                unset($row);
+            }
         }
 
         // Capture RETURNING id (single-row INSERT ... RETURNING id or single scalar column)
