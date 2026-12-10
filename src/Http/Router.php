@@ -22,6 +22,8 @@ class Router
     private static array $routes = [];
     /** @var array<string, array<string, array<string, mixed>>> O(1) 静态路由查找表 [$method][$path] */
     private static array $staticRouteMap = [];
+    /** 是否注册了包含 .. / // / % / \0 的非常规静态路由（为 false 时静态命中可直接免扫描短路） */
+    private static bool $hasUnsafeStaticPath = false;
     /** @var array<string, array<string, array<string, mixed>>> O(1) 单尾参动态路由查找表 [$method][$prefix] */
     private static array $prefixRouteMap = [];
     /** @var array<string, array<string, true>> 同前缀多路由冲突标记（回退正则顺序匹配） */
@@ -263,8 +265,11 @@ class Router
         self::$routes[] = $routeEntry;
 
         if ($params === []) {
-            if (!isset(self::$staticRouteMap[$method][$fullPath]) && !str_contains($fullPath, '//') && strpbrk($fullPath, ".%\0") === false) {
+            if (!isset(self::$staticRouteMap[$method][$fullPath])) {
                 self::$staticRouteMap[$method][$fullPath] = $routeEntry;
+            }
+            if (str_contains($fullPath, '..') || str_contains($fullPath, '//') || strpbrk($fullPath, "%\0") !== false) {
+                self::$hasUnsafeStaticPath = true;
             }
         } else {
             self::$dynamicRoutesByMethod[$method][] = $routeEntry;
@@ -312,8 +317,8 @@ class Router
         $method = $request->method;
         $rawPath = $request->path;
 
-        // 0. 极速 O(1) 静态路由短路（无静态文件/目录挂载时，静态路由表不含 // 或遍历字符，直接命中）
-        if (self::$staticFiles === [] && self::$staticRoutes === []) {
+        // 0. 极速 O(1) 静态路由短路（无静态文件/目录挂载且无非常规静态路由时，含点静态路径如 /sitemap.xml 亦可 O(1) 命中，含 .. 的路径必然 miss 并落入下方安全检查）
+        if (self::$staticFiles === [] && self::$staticRoutes === [] && !self::$hasUnsafeStaticPath) {
             $fastStatic = self::$staticRouteMap[$method][$rawPath]
                 ?? ($method === 'HEAD' ? (self::$staticRouteMap['GET'][$rawPath] ?? null) : null)
                 ?? (self::$staticRouteMap['*'][$rawPath] ?? null);
@@ -575,6 +580,7 @@ class Router
     {
         self::$routes = [];
         self::$staticRouteMap = [];
+        self::$hasUnsafeStaticPath = false;
         self::$prefixRouteMap = [];
         self::$ambiguousPrefixes = [];
         self::$hasBroadDynamic = [];

@@ -141,6 +141,19 @@ final class RouterTest extends TestCase
         $this->expectExceptionMessage('bubble');
         $this->dispatch('GET', '/boom');
     }
+
+    public function testStaticRoutesWithDotsMatchWhileTraversalStillRejected(): void
+    {
+        Router::get('/sitemap.xml', static fn (): string => 'xml');
+        Router::get('/.well-known/assetlinks.json', static fn (): string => 'links');
+
+        $this->assertSame('xml', $this->dispatch('GET', '/sitemap.xml'));
+        $this->assertSame('links', $this->dispatch('GET', '/.well-known/assetlinks.json'));
+
+        $blocked = $this->dispatch('GET', '/../etc/passwd');
+        $this->assertIsArray($blocked);
+        $this->assertSame('Invalid path', $blocked['error'] ?? null);
+    }
 }
 
 final class RouterTestHandler
