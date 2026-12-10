@@ -165,6 +165,7 @@ class AsyncMysqlPdo extends PDO
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
             $this->fiberTransactions[$fiber] = $guard;
+            FiberDatabaseState::track($fiber, $this);
         } else {
             $this->rootTransaction = $guard;
         }
@@ -291,6 +292,12 @@ class AsyncMysqlPdo extends PDO
         return $version;
     }
 
+    /** @internal Drop an abandoned transaction guard (closes the dirty connection) and insert ID. */
+    public function clearFiberState(Fiber $fiber): void
+    {
+        unset($this->fiberInsertIds[$fiber], $this->fiberTransactions[$fiber]);
+    }
+
     private function currentTxConnection(): ?MysqlConnection
     {
         $fiber = Fiber::getCurrent();
@@ -351,6 +358,7 @@ class AsyncMysqlPdo extends PDO
         $fiber = Fiber::getCurrent();
         if ($fiber !== null) {
             $this->fiberInsertIds[$fiber] = $id;
+            FiberDatabaseState::track($fiber, $this);
         } else {
             $this->rootInsertId = $id;
         }

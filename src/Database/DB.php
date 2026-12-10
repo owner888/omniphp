@@ -77,6 +77,7 @@ class DB
             self::$pdo = $pdo;
         }
 
+        self::$inTransaction = false;
         self::$pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
         self::$pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
         self::$defaultDriver = (string) self::$pdo->getAttribute(PDO::ATTR_DRIVER_NAME);
@@ -201,6 +202,9 @@ class DB
      */
     public static function inTransaction(): bool
     {
+        if (self::$pdo instanceof AsyncMysqlPdo || self::$pdo instanceof AsyncPostgresPdo) {
+            return self::$pdo->inTransaction();
+        }
         if (self::$pdo !== null) {
             try {
                 return self::$pdo->inTransaction();
@@ -548,8 +552,12 @@ class DB
      */
     public static function beginTransaction(): bool
     {
-        self::$inTransaction = true;
-        return self::connection()->beginTransaction();
+        $pdo = self::connection();
+        $started = $pdo->beginTransaction();
+        if (!$pdo instanceof AsyncMysqlPdo && !$pdo instanceof AsyncPostgresPdo) {
+            self::$inTransaction = $started;
+        }
+        return $started;
     }
     
     /**

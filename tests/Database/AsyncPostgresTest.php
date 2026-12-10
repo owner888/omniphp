@@ -627,4 +627,192 @@ final class AsyncPostgresTest extends TestCase
             }
         });
     }
+
+    public function testFiberKernelCleansAbandonedTransactionAndInsertIdOnReusedFiber(): void
+    {
+        $pdo = $this->bootPg(['pool_size' => 4, 'query_timeout' => 5.0]);
+        $pdo->exec('CREATE TABLE fiber_cleanup_items (id SERIAL PRIMARY KEY, label TEXT NOT NULL)');
+
+        \OmniPHP\Http\Router::clear();
+        \OmniPHP\Http\RequestLogger::disable();
+
+        \OmniPHP\Http\Router::get('/abandon', static function (\OmniPHP\Http\Context $ctx): void {
+            DB::beginTransaction();
+            DB::insert('INSERT INTO fiber_cleanup_items (label) VALUES (?)', ['abandoned']);
+            $ctx->json([
+                'in_tx' => DB::inTransaction(),
+                'last_id' => DB::lastInsertId(),
+                'fiber' => spl_object_id(\Fiber::getCurrent()),
+            ]);
+            // Intentionally return without commit/rollBack
+        });
+
+        \OmniPHP\Http\Router::get('/check', static function (\OmniPHP\Http\Context $ctx): void {
+            $ctx->json([
+                'in_tx' => DB::inTransaction(),
+                'last_id' => DB::lastInsertId(),
+                'fiber' => spl_object_id(\Fiber::getCurrent()),
+            ]);
+        });
+
+        try {
+            Async::run(static function () use ($pdo): void {
+                $server = new \Owner888\Server\Http\HttpServer(
+                    \OmniPHP\Http\FiberKernel::handle(...),
+                    new \Owner888\Server\ServerConfig(
+                        host: '127.0.0.1',
+                        port: 0,
+                        drainTimeout: 1.0,
+                        http2: true,
+                        streamFiberPoolSize: 4,
+                    ),
+                );
+                $server->listen();
+                $port = $server->port();
+                $serverFiber = Async::spawn(static fn () => $server->serve());
+
+                try {
+                    // Sibling Fiber holds its own active transaction concurrently
+                    $siblingStarted = new \Owner888\Async\Deferred();
+                    $allowCommit = new \Owner888\Async\Deferred();
+                    $sibling = Async::spawn(static function () use ($pdo, $siblingStarted, $allowCommit): bool {
+                        DB::beginTransaction();
+                        DB::insert('INSERT INTO fiber_cleanup_items (label) VALUES (?)', ['sibling-committed']);
+                        $siblingStarted->complete(null);
+                        $allowCommit->future->await();
+                        $stillInTx = DB::inTransaction();
+                        DB::commit();
+                        return $stillInTx;
+                    });
+                    $siblingStarted->future->await();
+
+                    // 1. Two sequential HTTP/1.1 Keep-Alive requests reuse one handler Fiber
+                    $sock = \Owner888\Async\Socket::connect('127.0.0.1', $port);
+                    try {
+                        $sock->write("GET /abandon HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n");
+                        $r1 = self::readSimpleHttpJson($sock);
+                        self::assertTrue($r1['in_tx']);
+                        self::assertNotSame('0', $r1['last_id']);
+
+                        $sock->write("GET /check HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+                        $r2 = self::readSimpleHttpJson($sock);
+                        self::assertSame($r1['fiber'], $r2['fiber'], 'Keep-Alive requests must reuse the same Fiber');
+                        self::assertFalse($r2['in_tx'], 'Abandoned transaction must not leak to next request on reused Fiber');
+                        self::assertSame('0', $r2['last_id'], 'lastInsertId must not leak to next request on reused Fiber');
+                    } finally {
+                        $sock->close();
+                    }
+
+                    // 2. Two sequential HTTP/2 streams on the same connection reuse a pooled handler Fiber
+                    $h2 = \Owner888\Async\Socket::connect('127.0.0.1', $port);
+                    try {
+                        $enc = new \Owner888\Http\Http2\HpackEncoder();
+                        $h2->write(
+                            \Owner888\Server\Http\Http2\Frame::PREFACE
+                            . \Owner888\Server\Http\Http2\Frame::encode(\Owner888\Server\Http\Http2\Frame::SETTINGS, 0, 0)
+                            . \Owner888\Server\Http\Http2\Frame::encode(
+                                \Owner888\Server\Http\Http2\Frame::HEADERS,
+                                \Owner888\Server\Http\Http2\Frame::END_HEADERS | \Owner888\Server\Http\Http2\Frame::END_STREAM,
+                                1,
+                                $enc->encode([[':method', 'GET'], [':scheme', 'http'], [':authority', '127.0.0.1'], [':path', '/abandon']]),
+                            ),
+                        );
+                        $h2r1 = self::readH2JsonResponse($h2, 1);
+                        self::assertTrue($h2r1['in_tx']);
+                        self::assertNotSame('0', $h2r1['last_id']);
+
+                        $h2->write(\Owner888\Server\Http\Http2\Frame::encode(
+                            \Owner888\Server\Http\Http2\Frame::HEADERS,
+                            \Owner888\Server\Http\Http2\Frame::END_HEADERS | \Owner888\Server\Http\Http2\Frame::END_STREAM,
+                            3,
+                            $enc->encode([[':method', 'GET'], [':scheme', 'http'], [':authority', '127.0.0.1'], [':path', '/check']]),
+                        ));
+                        $h2r2 = self::readH2JsonResponse($h2, 3);
+                        self::assertSame($h2r1['fiber'], $h2r2['fiber'], 'HTTP/2 pooled stream must reuse the same Fiber');
+                        self::assertFalse($h2r2['in_tx'], 'Abandoned HTTP/2 transaction must not leak to reused Fiber');
+                        self::assertSame('0', $h2r2['last_id'], 'Abandoned HTTP/2 lastInsertId must not leak to reused Fiber');
+                    } finally {
+                        $h2->close();
+                    }
+
+                    $allowCommit->complete(null);
+                    self::assertTrue($sibling->await(), 'Clearing another Fiber must not affect sibling transaction');
+                    // Sibling's clean connection stays idle; abandoned dirty connections were evicted (0 checked out)
+                    self::assertSame(1, $pdo->pool()->activeCount());
+                    self::assertSame(1, $pdo->pool()->idleCount());
+                } finally {
+                    $server->stop();
+                    $serverFiber->await();
+                }
+            });
+
+            $labels = $pdo->query('SELECT label FROM fiber_cleanup_items ORDER BY id')->fetchAll(PDO::FETCH_COLUMN);
+            self::assertSame(['sibling-committed'], $labels);
+        } finally {
+            \OmniPHP\Http\Router::clear();
+            \OmniPHP\Http\RequestLogger::enable();
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private static function readSimpleHttpJson(\Owner888\Async\Socket $sock): array
+    {
+        $buf = '';
+        while (!str_contains($buf, "\r\n\r\n")) {
+            $chunk = $sock->read(4096, 3.0);
+            if ($chunk === null || $chunk === '') {
+                break;
+            }
+            $buf .= $chunk;
+        }
+        [$head, $body] = explode("\r\n\r\n", $buf, 2);
+        if (preg_match('/Content-Length:\s*(\d+)/i', $head, $m)) {
+            $len = (int) $m[1];
+            while (strlen($body) < $len) {
+                $more = $sock->read(4096, 3.0);
+                if ($more === null || $more === '') {
+                    break;
+                }
+                $body .= $more;
+            }
+        }
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+        return $decoded;
+    }
+
+    /** @return array<string, mixed> */
+    private static function readH2JsonResponse(\Owner888\Async\Socket $sock, int $streamId): array
+    {
+        $body = '';
+        $readExact = static function (int $n) use ($sock): string {
+            $buf = '';
+            while (strlen($buf) < $n) {
+                $chunk = $sock->read($n - strlen($buf), 3.0);
+                if ($chunk === null || $chunk === '') {
+                    throw new \RuntimeException('Unexpected EOF on HTTP/2 test socket');
+                }
+                $buf .= $chunk;
+            }
+            return $buf;
+        };
+        while (true) {
+            $head = $readExact(9);
+            $len = (ord($head[0]) << 16) | (ord($head[1]) << 8) | ord($head[2]);
+            $type = ord($head[3]);
+            $flags = ord($head[4]);
+            $id = unpack('N', $head, 5)[1] & 0x7fffffff;
+            $payload = $len > 0 ? $readExact($len) : '';
+            if ($type === \Owner888\Server\Http\Http2\Frame::SETTINGS && ($flags & \Owner888\Server\Http\Http2\Frame::ACK) === 0) {
+                $sock->write(\Owner888\Server\Http\Http2\Frame::encode(\Owner888\Server\Http\Http2\Frame::SETTINGS, \Owner888\Server\Http\Http2\Frame::ACK, 0));
+            } elseif ($id === $streamId && $type === \Owner888\Server\Http\Http2\Frame::DATA) {
+                $body .= $payload;
+                if (($flags & \Owner888\Server\Http\Http2\Frame::END_STREAM) !== 0) {
+                    /** @var array<string, mixed> $decoded */
+                    $decoded = json_decode($body, true, flags: JSON_THROW_ON_ERROR);
+                    return $decoded;
+                }
+            }
+        }
+    }
 }

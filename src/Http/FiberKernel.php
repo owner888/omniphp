@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OmniPHP\Http;
 
+use OmniPHP\Database\FiberDatabaseState;
 use OmniPHP\Logger;
 use Owner888\Server\Http\Request as ServerRequest;
 use Owner888\Server\Http\ResponseWriter;
@@ -77,6 +78,10 @@ final class FiberKernel
             if ($logEnabled) {
                 RequestLogger::end($request, 500, $startTime, $writer);
             }
+        } finally {
+            // HTTP/1.1 Keep-Alive and opt-in HTTP/2 Fiber pools both reuse handler Fibers.
+            // Cleanup after the response (including streaming) even when a handler throws.
+            FiberDatabaseState::clearCurrent();
         }
     }
 
