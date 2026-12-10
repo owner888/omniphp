@@ -33,7 +33,7 @@ final class PostgresConnection
     private bool $dirty = false;
     /** @var array<string, string> Per-connection libpq prepared statement cache (sql => stmtName) */
     private array $preparedStatements = [];
-    /** @var array<string, array{0: list<string>, 1: array<string, string>}> Cached result column names & cast types per stmtName */
+    /** @var array<string, array{0: list<string>, 1: list<string>, 2: list<string>, 3: list<string>, 4: list<string>}> Cached column names & type-split cast lists per stmtName */
     private array $stmtMeta = [];
     private int $stmtSeq = 0;
     private const int MAX_PREPARED_STATEMENTS = 128;
@@ -510,21 +510,29 @@ final class PostgresConnection
         }
 
         if ($stmtName !== null && isset($this->stmtMeta[$stmtName]) && count($this->stmtMeta[$stmtName][0]) === $numFields) {
-            [$columns, $castCols] = $this->stmtMeta[$stmtName];
+            [$columns, $intCols, $floatCols, $boolCols, $byteaCols] = $this->stmtMeta[$stmtName];
         } else {
             $columns = [];
-            $castCols = [];
+            $intCols = [];
+            $floatCols = [];
+            $boolCols = [];
+            $byteaCols = [];
             for ($i = 0; $i < $numFields; $i++) {
                 $name = (string) pg_field_name($res, $i);
                 $type = (string) pg_field_type($res, $i);
                 $columns[$i] = $name;
-                if ($type === 'int2' || $type === 'int4' || $type === 'int8' || $type === 'oid'
-                    || $type === 'float4' || $type === 'float8' || $type === 'bool' || $type === 'bytea') {
-                    $castCols[$name] = $type;
+                if ($type === 'int4' || $type === 'int8' || $type === 'int2' || $type === 'oid') {
+                    $intCols[] = $name;
+                } elseif ($type === 'float8' || $type === 'float4') {
+                    $floatCols[] = $name;
+                } elseif ($type === 'bool') {
+                    $boolCols[] = $name;
+                } elseif ($type === 'bytea') {
+                    $byteaCols[] = $name;
                 }
             }
             if ($stmtName !== null) {
-                $this->stmtMeta[$stmtName] = [$columns, $castCols];
+                $this->stmtMeta[$stmtName] = [$columns, $intCols, $floatCols, $boolCols, $byteaCols];
             }
         }
 
@@ -533,21 +541,40 @@ final class PostgresConnection
             return new PostgresResult([], $affected, null, $columns);
         }
 
+        $hasOnlyInts = $intCols !== [] && $floatCols === [] && $boolCols === [] && $byteaCols === [];
+        $hasAnyCast = $intCols !== [] || $floatCols !== [] || $boolCols !== [] || $byteaCols !== [];
+
         if ($numRows === 1) {
             $row = pg_fetch_assoc($res, 0);
             if (!is_array($row)) {
                 $rows = [];
             } else {
-                if ($castCols !== []) {
-                    foreach ($castCols as $colName => $colType) {
-                        $val = $row[$colName];
-                        if ($val !== null) {
-                            $row[$colName] = match ($colType) {
-                                'int2', 'int4', 'int8', 'oid' => (int) $val,
-                                'float4', 'float8' => (float) $val,
-                                'bool' => $val === 't' || $val === 'true' || $val === '1',
-                                'bytea' => pg_unescape_bytea($val),
-                            };
+                if ($hasOnlyInts) {
+                    foreach ($intCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (int) $row[$c];
+                        }
+                    }
+                } elseif ($hasAnyCast) {
+                    foreach ($intCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (int) $row[$c];
+                        }
+                    }
+                    foreach ($floatCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (float) $row[$c];
+                        }
+                    }
+                    foreach ($boolCols as $c) {
+                        if ($row[$c] !== null) {
+                            $v = $row[$c];
+                            $row[$c] = $v === 't' || $v === 'true' || $v === '1';
+                        }
+                    }
+                    foreach ($byteaCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = pg_unescape_bytea($row[$c]);
                         }
                     }
                 }
@@ -557,17 +584,36 @@ final class PostgresConnection
             $rows = pg_fetch_all($res, PGSQL_ASSOC);
             if (!is_array($rows)) {
                 $rows = [];
-            } elseif ($castCols !== []) {
+            } elseif ($hasOnlyInts) {
                 foreach ($rows as &$row) {
-                    foreach ($castCols as $colName => $colType) {
-                        $val = $row[$colName];
-                        if ($val !== null) {
-                            $row[$colName] = match ($colType) {
-                                'int2', 'int4', 'int8', 'oid' => (int) $val,
-                                'float4', 'float8' => (float) $val,
-                                'bool' => $val === 't' || $val === 'true' || $val === '1',
-                                'bytea' => pg_unescape_bytea($val),
-                            };
+                    foreach ($intCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (int) $row[$c];
+                        }
+                    }
+                }
+                unset($row);
+            } elseif ($hasAnyCast) {
+                foreach ($rows as &$row) {
+                    foreach ($intCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (int) $row[$c];
+                        }
+                    }
+                    foreach ($floatCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = (float) $row[$c];
+                        }
+                    }
+                    foreach ($boolCols as $c) {
+                        if ($row[$c] !== null) {
+                            $v = $row[$c];
+                            $row[$c] = $v === 't' || $v === 'true' || $v === '1';
+                        }
+                    }
+                    foreach ($byteaCols as $c) {
+                        if ($row[$c] !== null) {
+                            $row[$c] = pg_unescape_bytea($row[$c]);
                         }
                     }
                 }

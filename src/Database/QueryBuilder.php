@@ -300,22 +300,33 @@ class QueryBuilder
         return $this->escapeId($column);
     }
     
+    /** @var array<string, string> O(1) 安全 WHERE 操作符白名单 */
+    private const ALLOWED_OPERATORS = [
+        '=' => '=',
+        '!=' => '!=',
+        '<>' => '<>',
+        '>' => '>',
+        '>=' => '>=',
+        '<' => '<',
+        '<=' => '<=',
+        'LIKE' => 'LIKE',
+        'NOT LIKE' => 'NOT LIKE',
+        'IN' => 'IN',
+        'NOT IN' => 'NOT IN',
+        'IS NULL' => 'IS NULL',
+        'IS NOT NULL' => 'IS NOT NULL',
+    ];
+
     /**
      * 验证 WHERE 操作符
      */
     private function validateOperator(string $operator): string
     {
-        // 白名单：只允许安全的操作符
-        $allowedOperators = ['=', '!=', '<>', '>', '>=', '<', '<=', 'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL'];
-        
-        $operator = strtoupper(trim($operator));
-        
-        if (!in_array($operator, $allowedOperators)) {
-            // 如果不在白名单中，默认使用 =
-            $operator = '=';
+        if (isset(self::ALLOWED_OPERATORS[$operator])) {
+            return $operator;
         }
-        
-        return $operator;
+        $normalized = strtoupper(trim($operator));
+        return self::ALLOWED_OPERATORS[$normalized] ?? '=';
     }
     
     /**
@@ -2022,20 +2033,40 @@ class QueryBuilder
      */
     private function buildSelectSql(): string
     {
-        $distinct = $this->distinct ? 'DISTINCT ' : '';
-        $sql = "SELECT {$distinct}" . implode(', ', $this->select) . " FROM {$this->table}";
-        $sql .= $this->buildIndexHint();   // FORCE INDEX 紧跟在 FROM 之后（仅 MySQL）
-        $sql .= $this->buildJoinSql();
-        $sql .= $this->buildWhereSql();
-        if (!empty($this->selectBindings)) {
+        $sql = ($this->distinct ? 'SELECT DISTINCT ' : 'SELECT ')
+            . implode(', ', $this->select)
+            . " FROM {$this->table}";
+
+        if ($this->forceIndex !== null && $this->forceIndex !== '') {
+            $sql .= $this->buildIndexHint();
+        }
+        if ($this->joins !== []) {
+            $sql .= $this->buildJoinSql();
+        }
+        if ($this->where !== []) {
+            $sql .= $this->buildWhereSql();
+        } else {
+            $this->bindings = [];
+        }
+        if ($this->selectBindings !== []) {
             $this->bindings = array_merge($this->selectBindings, $this->bindings);
         }
-        $sql .= $this->buildGroupBySql();
-        $sql .= $this->buildHavingSql();
-        $sql .= $this->buildOrderBySql();
-        $sql .= $this->buildLimitSql();
-        $sql .= $this->buildLockSql();
-        
+        if ($this->groupBy !== []) {
+            $sql .= $this->buildGroupBySql();
+        }
+        if ($this->having !== []) {
+            $sql .= $this->buildHavingSql();
+        }
+        if ($this->orderBy !== []) {
+            $sql .= $this->buildOrderBySql();
+        }
+        if ($this->limit !== null || $this->offset !== null) {
+            $sql .= $this->buildLimitSql();
+        }
+        if ($this->lock !== null) {
+            $sql .= $this->buildLockSql();
+        }
+
         return $sql;
     }
 
@@ -2077,11 +2108,23 @@ class QueryBuilder
      */
     private function buildWhereSql(): string
     {
-        if (empty($this->where)) {
+        if ($this->where === []) {
             $this->bindings = [];
             return '';
         }
-        
+
+        // Fast path for the 90% single simple predicate (e.g. WHERE "id" = ?)
+        if (count($this->where) === 1) {
+            $c = $this->where[0];
+            if (empty($c['nested']) && empty($c['raw'])) {
+                $op = $c['operator'];
+                if ($op !== 'IN' && $op !== 'NOT IN' && $op !== 'BETWEEN' && $op !== 'NOT BETWEEN' && $op !== 'IS NULL' && $op !== 'IS NOT NULL') {
+                    $this->bindings = [$c['value']];
+                    return " WHERE {$c['column']} {$op} ?";
+                }
+            }
+        }
+
         // 每次构建 WHERE 时重置 bindings，避免重连重试时重复追加
         $this->bindings = [];
         $conditions = [];
@@ -2148,7 +2191,7 @@ class QueryBuilder
      */
     private function buildOrderBySql(): string
     {
-        if (empty($this->orderBy)) {
+        if ($this->orderBy === []) {
             return '';
         }
 
@@ -2156,11 +2199,18 @@ class QueryBuilder
             $this->bindings = array_merge($this->bindings, $this->orderByBindings);
         }
 
+        if (count($this->orderBy) === 1) {
+            $o = $this->orderBy[0];
+            $dir = trim((string) $o[1]);
+            return $dir === '' ? " ORDER BY {$o[0]}" : " ORDER BY {$o[0]} {$dir}";
+        }
+
         // 空 direction（orderByRaw 写入的原始表达式）只输出表达式本身，不补方向
-        $orders = array_map(
-            fn($order) => trim((string)$order[1]) === '' ? $order[0] : "{$order[0]} {$order[1]}",
-            $this->orderBy
-        );
+        $orders = [];
+        foreach ($this->orderBy as $order) {
+            $dir = trim((string) $order[1]);
+            $orders[] = $dir === '' ? $order[0] : "{$order[0]} {$dir}";
+        }
         return ' ORDER BY ' . implode(', ', $orders);
     }
     
