@@ -849,12 +849,16 @@ final class PostgresConnection
     }
 
     /**
-     * Decode only the first associative row (skips pg_num_rows, pg_num_fields on hit, and [$row] wrapper).
+     * Decode only the first associative row (skips pg_num_fields on cache hit and the [$row] wrapper).
      *
      * @return ?array<string, mixed>
      */
     private function decodeFirstRowOnly(PgResult $res, string $stmtName): ?array
     {
+        // Explicitly seeking row 0 raises a warning on an empty result.
+        if (pg_num_rows($res) === 0) {
+            return null;
+        }
         $row = pg_fetch_assoc($res, 0);
         if (!is_array($row)) {
             return null;

@@ -190,6 +190,23 @@ final class AsyncPostgresTest extends TestCase
         self::assertSame('what?', json_decode((string) $row['meta'], true)['q']);
     }
 
+    public function testPreparedFirstReturnsNullWithoutWarningsOnEmptyResults(): void
+    {
+        $pdo = $this->bootPg(['pool_size' => 1]);
+        $pdo->exec('CREATE TABLE first_lookup (id INTEGER PRIMARY KEY, available BOOLEAN NOT NULL)');
+        $pdo->exec('INSERT INTO first_lookup VALUES (1, TRUE)');
+
+        // Reuse the same prepared statement on the Fiber fast path, including after a miss.
+        Async::run(static function (): void {
+            $lookup = static fn (int $id): ?array => DB::table('first_lookup')->where('id', $id)->first();
+            $expected = ['id' => 1, 'available' => true];
+            self::assertSame($expected, $lookup(1));
+            self::assertNull($lookup(2));
+            self::assertNull($lookup(3));
+            self::assertSame($expected, $lookup(1));
+        });
+    }
+
     public function testQueryBuilderDialectUpsertLocksSoftDeletesAndMultiSchema(): void
     {
         $this->bootPg();
