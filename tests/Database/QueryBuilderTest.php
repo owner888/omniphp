@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace OmniPHP\Tests\Database;
 
+use OmniPHP\Database\DB;
 use OmniPHP\Database\QueryBuilder;
+use OmniPHP\Logger;
 use PDO;
 use PHPUnit\Framework\TestCase;
 
@@ -30,7 +32,7 @@ final class QueryBuilderTest extends TestCase
         $this->assertSame('SELECT * FROM "users"', $this->table()->toSql());
     }
 
-    public function testSelectSubAcceptsStandaloneBuildersAndLegacyProjections(): void
+    public function testSelectSubAcceptsBuildersExplicitClosuresAndBoundExpressions(): void
     {
         $sub = (new \OmniPHP\Query\QueryBuilder($this->pdo, 'orders'))->select('id')->where('id', 7);
         $factory = new class ($sub) {
@@ -40,12 +42,17 @@ final class QueryBuilderTest extends TestCase
                 return $this->query;
             }
         };
-        foreach ([$sub, fn () => $sub, [$factory, 'query']] as $projection) {
+        foreach ([$sub, fn () => $sub, $factory->query(...)] as $projection) {
             $query = $this->table()->selectSub($projection, 'order_id')->where('active', 1);
             $this->assertSame('SELECT *, (SELECT "id" FROM "orders" WHERE "id" = ?) AS "order_id" FROM "users" WHERE "active" = ?', $query->toSql());
             $this->assertSame([7, 1], $query->getBindings());
         }
-        $this->assertSame('SELECT *, (SELECT 1) AS "flag" FROM "users"', $this->table()->selectSub('SELECT 1', 'flag')->toSql());
+        $q = $this->table()->where('active', 1)->selectSub(DB::raw('SELECT ?', ["a' ?"]), 'flag');
+        $this->assertSame('SELECT *, (SELECT ?) AS "flag" FROM "users" WHERE "active" = ?', $q->toSql());
+        $this->assertSame(["a' ?", 1], $q->getBindings());
+        $this->pdo->exec('CREATE TABLE users (active INTEGER)');
+        $this->pdo->exec('INSERT INTO users VALUES (1), (0)');
+        $this->assertSame(["a' ?"], $q->statement()->fetchAll(PDO::FETCH_COLUMN, 1));
     }
 
     public function testWhereChainProducesPlaceholdersAndBindings(): void
@@ -160,11 +167,77 @@ final class QueryBuilderTest extends TestCase
         $this->assertSame([5, 1], $q->getBindings());
     }
 
-    public function testIdentifiersAreStrippedOfUnsafeCharacters(): void
+    public function testInvalidNamesCannotResolveToAnExistingIdentifier(): void
     {
-        $q = $this->table('users; DROP TABLE x')->where('na`me', 'x');
+        foreach (['mysql' => '`', 'sqlite' => '"', 'pgsql' => '"'] as $driver => $quote) {
+            $this->assertSame("{$quote}app{$quote}.{$quote}users{$quote}", DB::escapeIdentifierForDriver('app.users', $driver));
+            foreach (['na`me', 'app..users', 'users;', "name\0", 'an alias', ''] as $name) {
+                try {
+                    DB::escapeIdentifierForDriver($name, $driver);
+                    $this->fail('A malformed identifier was rewritten');
+                } catch (\InvalidArgumentException) {
+                    $this->addToAssertionCount(1);
+                }
+            }
+        }
+        $this->expectException(\InvalidArgumentException::class);
+        $this->table()->where('na`me', 'x');
+    }
 
-        $this->assertSame('SELECT * FROM "usersDROPTABLEx" WHERE "name" = ?', $q->toSql());
+    public function testSelectSubRejectsUnorderedBindings(): void
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->table()->selectSub(DB::raw('SELECT :value', ['value' => 3]), 'flag');
+    }
+
+    public function testSelectSubRejectsImplicitSql(): void
+    {
+        $this->expectException(\TypeError::class);
+        $this->table()->selectSub('SELECT 1', 'flag');
+    }
+
+    public static function unexpectedCallback(): never
+    {
+        throw new \LogicException('An implicit callback ran');
+    }
+
+    public function testImplicitCallbacksAreRejectedBeforeDispatch(): void
+    {
+        foreach ([self::class . '::unexpectedCallback', [self::class, 'unexpectedCallback']] as $callback) {
+            foreach (['whereExists', 'whereNotExists'] as $method) {
+                try {
+                    $this->table()->$method($callback);
+                    $this->fail('Expected a rejected callback');
+                } catch (\InvalidArgumentException) {
+                    $this->addToAssertionCount(1);
+                }
+            }
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\RunInSeparateProcess]
+    public function testSlowWarningsNeverPrintSqlBindingsOrFailureDetails(): void
+    {
+        Logger::init(enableFileLog: false);
+        DB::setSlowThreshold(0.5);
+        DB::disableQueryLog();
+        ob_start();
+        try {
+            DB::logQuery("SELECT 'private-literal' WHERE a = ?", ['private-value'], 0.5);
+            $this->assertSame([], DB::getQueryLog());
+            DB::enableQueryLog();
+            DB::logQuery("FAILED: private-error\nprivate-line", ['private-key' => 'private-value'], 1.0);
+            DB::logQuery('SELECT ?', ['private-fast'], 0.1);
+            $output = ob_get_contents();
+        } finally {
+            ob_end_clean();
+        }
+        $this->assertSame(2, substr_count($output, '[DB SLOW]'));
+        $this->assertStringContainsString('500ms', $output);
+        $this->assertStringContainsString('FAILED', $output);
+        $this->assertStringNotContainsString('private-', $output);
+        $this->assertCount(1, DB::getSlowQueries());
+        $this->assertSame(['private-key' => 'private-value'], DB::getQueryLog()[0]['bindings']);
     }
 
     public function testBindingsAreRebuiltOnEveryToSql(): void

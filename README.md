@@ -118,3 +118,15 @@ CI runs `composer validate`, `php -l` and PHPUnit on PHP 8.4 for every push and 
 ## License
 
 MIT — see [LICENSE](LICENSE). Query builder guide: [docs/database.md](docs/database.md).
+
+### Database compatibility
+
+- Malformed identifiers now throw instead of silently resolving to a different name.
+  Allowlist table and column choices; use `selectRaw()` for trusted expressions.
+- Pass a builder or an explicit closure to subqueries. Replace callback names and
+  method arrays with first-class callables such as `$factory->query(...)`.
+  Replace `selectSub('SELECT 1', 'flag')` with `selectSub(DB::raw('SELECT ?', [1]), 'flag')`.
+  Raw SQL is application code; bind external values using positional placeholders.
+- Slow warnings report time and operation only. `DB::enableQueryLog()` still collects
+  SQL and bindings in memory for debugging. Do not export it to shared logs. Disable
+  and flush it after use, particularly in long-running workers.

@@ -320,25 +320,15 @@ class DB
             return self::$escapedIdentifierCache[$driver][$identifier];
         }
 
-        $quote = static fn (string $part): string => match ($driver) {
-            'mysql' => "`{$part}`",           // MySQL 使用反引号
-            'pgsql' => "\"{$part}\"",         // PostgreSQL 使用双引号
-            'sqlite' => "\"{$part}\"",        // SQLite 使用双引号
-            default => $part,
-        };
-
-        // 支持 schema.table 形式的点分限定标识符（如 core.users -> "core"."users"）
-        if (str_contains($identifier, '.')) {
-            $parts = array_filter(
-                array_map(static fn (string $p): string => (string) preg_replace('/[^a-zA-Z0-9_]/', '', $p), explode('.', $identifier)),
-                static fn (string $p): bool => $p !== '',
-            );
-            $escaped = implode('.', array_map($quote, $parts));
-        } else {
-            // 移除危险字符，只允许字母、数字、下划线
-            $clean = (string) preg_replace('/[^a-zA-Z0-9_]/', '', $identifier);
-            $escaped = $quote($clean);
+        if (!preg_match('/\A[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*\z/', $identifier)) {
+            throw new \InvalidArgumentException('Invalid SQL identifier');
         }
+        $quote = match ($driver) {
+            'mysql' => '`',
+            'pgsql', 'sqlite' => '"',
+            default => throw new \InvalidArgumentException('Unsupported database driver'),
+        };
+        $escaped = $quote . str_replace('.', $quote . '.' . $quote, $identifier) . $quote;
 
         if (count(self::$escapedIdentifierCache[$driver] ?? []) < 512) {
             self::$escapedIdentifierCache[$driver][$identifier] = $escaped;
@@ -644,8 +634,10 @@ class DB
         // 慢查询检测（始终开启，不依赖 logging 开关）
         if ($time >= self::$slowThreshold) {
             $timeMs = round($time * 1000, 2);
-            $bindStr = empty($bindings) ? '' : ' | Bindings: ' . json_encode($bindings, JSON_UNESCAPED_UNICODE);
-            Logger::warning("[DB SLOW] {$timeMs}ms | {$sql}{$bindStr}");
+            // SQL may itself contain literals, comments or a driver error. Emit only fixed labels.
+            $operation = preg_match('/\A\s*(SELECT|INSERT|UPDATE|DELETE|FAILED)\b/i', $sql, $match)
+                ? strtoupper($match[1]) : 'OTHER';
+            Logger::warning("[DB SLOW] {$timeMs}ms | {$operation}");
         }
         
         // 查询日志记录（需要开启 logging）

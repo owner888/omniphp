@@ -9,25 +9,18 @@ use OmniPHP\Logger;
 /** Keep connection recovery, logging and the async PostgreSQL fast path in the framework. */
 class QueryBuilder extends \OmniPHP\Query\QueryBuilder
 {
-    protected function escapeId(string $identifier): string
+    public function selectSub(\Closure|\OmniPHP\Query\QueryBuilder|RawExpression $query, string $as): self
     {
-        return DB::escapeIdentifierForDriver($identifier, $this->driver);
-    }
-
-    /** Legacy framework API: string projections must be trusted SQL. */
-    // PHP 8.4 does not infer that callable covers the parent's explicit Closure type.
-    public function selectSub(\Closure|callable|\OmniPHP\Query\QueryBuilder|string $query, string $as): self
-    {
-        $sub = is_string($query) ? ['sql' => $query, 'bindings' => []] : $this->resolveSubQuery($query);
-        return $this->addSubquery($sub, $as);
-    }
-
-    protected function resolveSubQuery(callable|\OmniPHP\Query\QueryBuilder $subQuery): array
-    {
-        if (is_string($subQuery) || is_array($subQuery)) {
-            $subQuery = \Closure::fromCallable($subQuery);
+        if ($query instanceof RawExpression) {
+            if (!array_is_list($query->bindings)) {
+                throw new \InvalidArgumentException('Subquery bindings must be positional');
+            }
+            return $this->addSubquery([
+                'sql' => $query->expression,
+                'bindings' => $query->bindings,
+            ], $as);
         }
-        return parent::resolveSubQuery($subQuery);
+        return parent::selectSub($query, $as);
     }
 
     protected function batchTransaction(string $operation): void
@@ -65,7 +58,7 @@ class QueryBuilder extends \OmniPHP\Query\QueryBuilder
             }
 
             $time = microtime(true) - $start;
-            DB::logQuery('FAILED: ' . ($this->lastExecutedSql ?? $e->getMessage()), $this->bindings, $time);
+            DB::logQuery('FAILED: ' . ($this->lastExecutedSql ?? 'unknown statement'), $this->bindings, $time);
 
             throw $e;
         }
