@@ -31,6 +31,7 @@
         "ext-json": "*",
         "ext-mbstring": "*",
         "ext-pdo": "*",
+        "omniphp/query-builder": "^1.0",
         "owner888/php-async": "^1.4.4",
         "owner888/php-http": "^1.2.1",
         "owner888/php-mysql": "^1.0",
