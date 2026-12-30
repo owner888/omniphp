@@ -30,6 +30,24 @@ final class QueryBuilderTest extends TestCase
         $this->assertSame('SELECT * FROM "users"', $this->table()->toSql());
     }
 
+    public function testSelectSubAcceptsStandaloneBuildersAndLegacyProjections(): void
+    {
+        $sub = (new \OmniPHP\Query\QueryBuilder($this->pdo, 'orders'))->select('id')->where('id', 7);
+        $factory = new class ($sub) {
+            public function __construct(private \OmniPHP\Query\QueryBuilder $query) {}
+            public function query(): \OmniPHP\Query\QueryBuilder
+            {
+                return $this->query;
+            }
+        };
+        foreach ([$sub, fn () => $sub, [$factory, 'query']] as $projection) {
+            $query = $this->table()->selectSub($projection, 'order_id')->where('active', 1);
+            $this->assertSame('SELECT *, (SELECT "id" FROM "orders" WHERE "id" = ?) AS "order_id" FROM "users" WHERE "active" = ?', $query->toSql());
+            $this->assertSame([7, 1], $query->getBindings());
+        }
+        $this->assertSame('SELECT *, (SELECT 1) AS "flag" FROM "users"', $this->table()->selectSub('SELECT 1', 'flag')->toSql());
+    }
+
     public function testWhereChainProducesPlaceholdersAndBindings(): void
     {
         $q = $this->table()->where('status', 1)->where('age', '>', 18)->orWhere('vip', true);

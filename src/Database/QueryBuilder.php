@@ -15,7 +15,8 @@ class QueryBuilder extends \OmniPHP\Query\QueryBuilder
     }
 
     /** Legacy framework API: string projections must be trusted SQL. */
-    public function selectSub(callable|\OmniPHP\Query\QueryBuilder|string $query, string $as): self
+    // PHP 8.4 does not infer that callable covers the parent's explicit Closure type.
+    public function selectSub(\Closure|callable|\OmniPHP\Query\QueryBuilder|string $query, string $as): self
     {
         $sub = is_string($query) ? ['sql' => $query, 'bindings' => []] : $this->resolveSubQuery($query);
         return $this->addSubquery($sub, $as);
